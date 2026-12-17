@@ -311,6 +311,10 @@ marketing_name AMD Radeon 8060S Graphics
         assert_ne!(dgpu_ctrl_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_COHERENT, 0);
         assert_eq!(dgpu_ctrl_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_VRAM, 0);
 
+        let dgpu_exec_flags = select_kfd_alloc_flags(false, true, false);
+        assert_ne!(dgpu_exec_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_VRAM, 0);
+        assert_ne!(dgpu_exec_flags & kfd::KFD_IOC_ALLOC_MEM_FLAGS_EXECUTABLE, 0);
+
         // AQL ring wrap backpressure (`read_dispatch_id` vs `write_idx`)
         assert!(aql_ring_has_space(0, 0, 64));
         assert!(aql_ring_has_space(63, 0, 64));
@@ -1299,5 +1303,32 @@ flags 0
             cluster.disable_peer_access(0, 7),
             Err(HalError::PeerAccessNotEnabled)
         );
+        assert_eq!(kfd::compute_kfd_vm_acquire_settle_ms(false), 15);
+        assert_eq!(kfd::compute_kfd_vm_acquire_settle_ms(true), 50);
+    }
+
+    #[test]
+    fn gfx1151_cwsr_fallback() {
+        let gfx1151_props_text = "\
+gpu_id 55151
+simd_count 80
+simd_per_cu 2
+max_waves_per_simd 16
+lds_size_in_kb 64
+gfx_target_version 110501
+local_mem_size 536870912
+";
+        let props = parse_kfd_topology_properties(gfx1151_props_text).expect("gfx1151 props");
+        assert_eq!(props.cwsr_size, 0);
+        assert_eq!(props.ctl_stack_size, 0);
+        let (q_sizes, per_xcc_cwsr) = kfd::compute_kfd_queue_sizes_from_props(&props);
+        // 40 CUs, wave_num = 40 * 32 = 1280, vgpr_per_cu = 0x60_000 -> wg_data_per_cu = 0x75_000
+        // ctl_stack = align4k(40 + 1280 * 12 + 8) = 16384
+        // wg_data_size = 40 * 0x75_000 = 19_169_280 -> per_xcc_cwsr = 19_185_664
+        // debug_mem = align64(1280 * 32) = 40_960 -> total_cwsr = 19_226_624
+        assert_eq!(q_sizes.ctl_stack_bytes, 16_384);
+        assert_eq!(per_xcc_cwsr, 19_185_664);
+        assert_eq!(q_sizes.ctx_save_restore_bytes, 19_226_624);
+        assert_eq!(q_sizes.eop_bytes, 4_096);
     }
 }

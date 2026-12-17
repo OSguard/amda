@@ -8,6 +8,7 @@ members = [
     "crates/amda-cublas",
     "crates/amda-nccl",
     "crates/amda-nvml",
+    "crates/amda-nvrtc",
     "crates/amda-cli",
 ]
 resolver = "2"

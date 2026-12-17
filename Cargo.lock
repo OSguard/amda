@@ -71,6 +71,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "amda-nvrtc"
+version = "0.1.0"
+dependencies = [
+ "amda-compiler",
+ "amda-elf",
+]
+
+[[package]]
 name = "amda-runtime"
 version = "0.1.0"
 dependencies = [

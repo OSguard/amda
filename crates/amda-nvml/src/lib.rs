@@ -7,7 +7,7 @@ use amda_hal::{
     discover_kfd_topology_devices, parse_kfd_topology_properties, DeviceBackend, DeviceInfo,
     MockBackend,
 };
-use core::ffi::{c_char, c_uint, c_ulonglong, c_void};
+use core::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CStr};
 use std::fs;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -41,6 +41,36 @@ pub struct NvmlMemoryT {
     pub total: c_ulonglong,
     pub free: c_ulonglong,
     pub used: c_ulonglong,
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+#[repr(C)]
+pub struct NvmlMemoryV2T {
+    pub version: c_uint,
+    pub total: c_ulonglong,
+    pub reserved: c_ulonglong,
+    pub free: c_ulonglong,
+    pub used: c_ulonglong,
+}
+
+const NVML_P2P_STATUS_OK: c_int = 0;
+const NVML_P2P_STATUS_NOSUPPORT: c_int = 2;
+const NVML_DEVICE_ARCH_AMPERE: c_uint = 7;
+const NVML_DEVICE_ARCH_ADA: c_uint = 8;
+const NVML_DEVICE_ARCH_HOPPER: c_uint = 9;
+
+/// Returns the reported CUDA compute capability `(major, minor)`, defaulting to `(8, 9)` (`sm_89`)
+/// and honoring `AMDA_CUDA_ARCH=80|89|90` (or `8.0|8.9|9.0`).
+pub fn reported_cuda_compute_capability() -> (c_int, c_int) {
+    match std::env::var("AMDA_CUDA_ARCH")
+        .unwrap_or_else(|_| "89".to_owned())
+        .trim()
+        .trim_start_matches("sm_")
+    {
+        "80" | "8.0" | "8" => (8, 0),
+        "90" | "9.0" | "90a" | "9" => (9, 0),
+        _ => (8, 9),
+    }
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -315,25 +345,30 @@ fn parse_sysfs_pci_id_pair(vendor_text: &str, device_text: &str) -> Option<c_uin
     Some((device << 16) | vendor)
 }
 
+fn read_kfd_render_minors_in(sysfs_root: &Path) -> Vec<u32> {
+    let kfd_nodes_dir = sysfs_root.join("class/kfd/kfd/topology/nodes");
+    let Ok(entries) = fs::read_dir(&kfd_nodes_dir) else {
+        return Vec::new();
+    };
+    let mut raw_nodes: Vec<(String, String)> = Vec::new();
+    for entry in entries.filter_map(Result::ok) {
+        let Ok(name) = entry.file_name().into_string() else {
+            continue;
+        };
+        if let Ok(props_text) = fs::read_to_string(entry.path().join("properties")) {
+            raw_nodes.push((name, props_text));
+        }
+    }
+    resolve_kfd_render_minors(&raw_nodes)
+}
+
 fn resolve_drm_device_dir_in(sysfs_root: &Path, dev_idx: usize) -> Option<PathBuf> {
     // 1. Prefer KFD topology `/sys/class/kfd/kfd/topology/nodes/<N>/properties` -> `renderD{minor}/device`
-    let kfd_nodes_dir = sysfs_root.join("class/kfd/kfd/topology/nodes");
-    if let Ok(entries) = fs::read_dir(&kfd_nodes_dir) {
-        let mut raw_nodes: Vec<(String, String)> = Vec::new();
-        for entry in entries.filter_map(Result::ok) {
-            let Ok(name) = entry.file_name().into_string() else {
-                continue;
-            };
-            if let Ok(props_text) = fs::read_to_string(entry.path().join("properties")) {
-                raw_nodes.push((name, props_text));
-            }
-        }
-        let minors = resolve_kfd_render_minors(&raw_nodes);
-        if let Some(&minor) = minors.get(dev_idx) {
-            let render_dev = sysfs_root.join(format!("class/drm/renderD{minor}/device"));
-            if render_dev.exists() {
-                return Some(render_dev);
-            }
+    let minors = read_kfd_render_minors_in(sysfs_root);
+    if let Some(&minor) = minors.get(dev_idx) {
+        let render_dev = sysfs_root.join(format!("class/drm/renderD{minor}/device"));
+        if render_dev.exists() {
+            return Some(render_dev);
         }
     }
 
@@ -724,6 +759,222 @@ pub extern "C" fn nvmlDeviceGetPciInfo(
 }
 
 #[no_mangle]
+pub extern "C" fn nvmlDeviceGetIndex(device: NvmlDeviceT, index: *mut c_uint) -> NvmlReturnT {
+    nvml_try(|| {
+        if index.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let (idx, _) = get_runtime_and_device(device)?;
+        unsafe {
+            *index = idx as c_uint;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetMinorNumber(
+    device: NvmlDeviceT,
+    minorNumber: *mut c_uint,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if minorNumber.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let (idx, info) = get_runtime_and_device(device)?;
+        let minor = if info.backend_name == "mock-virtual-gpu" {
+            idx as c_uint
+        } else {
+            let sysfs = linux_sysfs_root();
+            let kfd_minor = sysfs
+                .and_then(|root| read_kfd_render_minors_in(root).get(idx).copied());
+            kfd_minor.unwrap_or(idx as u32)
+        };
+        unsafe {
+            *minorNumber = minor;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetCudaComputeCapability(
+    device: NvmlDeviceT,
+    major: *mut c_int,
+    minor: *mut c_int,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if major.is_null() || minor.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let _ = get_runtime_and_device(device)?;
+        let (maj, min) = reported_cuda_compute_capability();
+        unsafe {
+            *major = maj;
+            *minor = min;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetArchitecture(
+    device: NvmlDeviceT,
+    arch: *mut c_uint,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if arch.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let _ = get_runtime_and_device(device)?;
+        let (maj, min) = reported_cuda_compute_capability();
+        let val = match (maj, min) {
+            (8, 0) => NVML_DEVICE_ARCH_AMPERE,
+            (9, _) => NVML_DEVICE_ARCH_HOPPER,
+            _ => NVML_DEVICE_ARCH_ADA,
+        };
+        unsafe {
+            *arch = val;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetMemoryInfo_v2(
+    device: NvmlDeviceT,
+    memory: *mut NvmlMemoryV2T,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if memory.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let mut basic = NvmlMemoryT::default();
+        let rc = nvmlDeviceGetMemoryInfo(device, &mut basic);
+        if rc != NvmlReturnT::NVML_SUCCESS {
+            return Err(rc);
+        }
+        unsafe {
+            (*memory).total = basic.total;
+            (*memory).reserved = 0;
+            (*memory).free = basic.free;
+            (*memory).used = basic.used;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetP2PStatus(
+    device1: NvmlDeviceT,
+    device2: NvmlDeviceT,
+    _p2pIndex: c_int,
+    p2pStatus: *mut c_int,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if p2pStatus.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let (idx1, _) = get_runtime_and_device(device1)?;
+        let (idx2, _) = get_runtime_and_device(device2)?;
+        unsafe {
+            *p2pStatus = if idx1 == idx2 {
+                NVML_P2P_STATUS_NOSUPPORT
+            } else {
+                NVML_P2P_STATUS_OK
+            };
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetHandleByPciBusId_v2(
+    pciBusId: *const c_char,
+    device: *mut NvmlDeviceT,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if pciBusId.is_null() || device.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let target = unsafe { CStr::from_ptr(pciBusId) }
+            .to_str()
+            .map_err(|_| NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT)?;
+        let wanted = parse_pci_slot_name(target).ok_or(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT)?;
+        let count = {
+            let st = state().lock().expect("nvml state lock");
+            if st.init_count == 0 {
+                return Err(NvmlReturnT::NVML_ERROR_UNINITIALIZED);
+            }
+            st.devices
+                .as_ref()
+                .ok_or(NvmlReturnT::NVML_ERROR_UNINITIALIZED)?
+                .len()
+        };
+        for idx in 0..count {
+            let handle = (idx + 1) as NvmlDeviceT;
+            let mut pci = NvmlPciInfoT::default();
+            if nvmlDeviceGetPciInfo_v3(handle, &mut pci) == NvmlReturnT::NVML_SUCCESS
+                && pci.domain == wanted.domain
+                && pci.bus == wanted.bus
+                && pci.device == wanted.device
+                && wanted.function == 0
+            {
+                unsafe {
+                    *device = handle;
+                }
+                return Ok(());
+            }
+        }
+        Err(NvmlReturnT::NVML_ERROR_NOT_FOUND)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetHandleByPciBusId(
+    pciBusId: *const c_char,
+    device: *mut NvmlDeviceT,
+) -> NvmlReturnT {
+    nvmlDeviceGetHandleByPciBusId_v2(pciBusId, device)
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlSystemGetDriverVersion(
+    version: *mut c_char,
+    length: c_uint,
+) -> NvmlReturnT {
+    nvml_try(|| write_cstr_buf(version, length as usize, "575.51.03"))
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlSystemGetNVMLVersion(
+    version: *mut c_char,
+    length: c_uint,
+) -> NvmlReturnT {
+    nvml_try(|| write_cstr_buf(version, length as usize, "12.575.51"))
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlSystemGetCudaDriverVersion_v2(
+    cudaDriverVersion: *mut c_int,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if cudaDriverVersion.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        unsafe {
+            *cudaDriverVersion = 13050;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlSystemGetCudaDriverVersion(cudaDriverVersion: *mut c_int) -> NvmlReturnT {
+    nvmlSystemGetCudaDriverVersion_v2(cudaDriverVersion)
+}
+
+#[no_mangle]
 pub extern "C" fn nvmlErrorString(result: NvmlReturnT) -> *const c_char {
     let msg: &'static [u8] = match result {
         NvmlReturnT::NVML_SUCCESS => b"Success\0",
@@ -823,6 +1074,49 @@ mod tests {
             .to_str()
             .expect("utf8");
         assert_eq!(ok_str, "Success");
+
+        let mut maj = 0;
+        let mut min = 0;
+        assert_eq!(
+            nvmlDeviceGetCudaComputeCapability(dev, &mut maj, &mut min),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!((maj, min), reported_cuda_compute_capability());
+
+        let mut drv_ver = [0 as c_char; 32];
+        assert_eq!(
+            nvmlSystemGetDriverVersion(drv_ver.as_mut_ptr(), 32),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(
+            nvmlSystemGetNVMLVersion(drv_ver.as_mut_ptr(), 32),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        let mut cuda_drv = 0;
+        assert_eq!(
+            nvmlSystemGetCudaDriverVersion_v2(&mut cuda_drv),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(cuda_drv, 13050);
+
+        let mut mem2 = NvmlMemoryV2T::default();
+        assert_eq!(
+            nvmlDeviceGetMemoryInfo_v2(dev, &mut mem2),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(mem2.total, mem.total);
+
+        let mut minor_num = 999;
+        assert_eq!(
+            nvmlDeviceGetMinorNumber(dev, &mut minor_num),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        let mut by_pci: NvmlDeviceT = core::ptr::null_mut();
+        assert_eq!(
+            nvmlDeviceGetHandleByPciBusId_v2(pci.busId.as_ptr(), &mut by_pci),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(by_pci, dev);
 
         assert_eq!(nvmlShutdown(), NvmlReturnT::NVML_SUCCESS);
         // Second init still active

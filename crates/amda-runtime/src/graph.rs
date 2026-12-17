@@ -650,6 +650,11 @@ impl ExecutionGraph {
         &self.nodes
     }
 
+    /// Returns directed dependency edges `(from_idx, to_idx)` between staged nodes.
+    pub fn edges(&self) -> &[(usize, usize)] {
+        &self.edges
+    }
+
     /// Inspects consecutive kernel launches for cross-kernel JIT fusion opportunities.
     pub fn analyze_fusion_opportunities(&self) -> Vec<FusionCandidate> {
         let ir_refs: Vec<&IrKernel> = self

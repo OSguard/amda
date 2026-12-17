@@ -5210,7 +5210,7 @@ pub mod linux {
             let (&base_va, rec) = allocs
                 .range(..=ptr)
                 .next_back()
-                .ok_or_else(|| HalError::InvalidHandle("KFD allocation for DMA-BUF export"))?;
+                .ok_or(HalError::InvalidHandle("KFD allocation for DMA-BUF export"))?;
             let off = (ptr - base_va) as usize;
             if off >= rec.map_len {
                 return Err(HalError::InvalidHandle(

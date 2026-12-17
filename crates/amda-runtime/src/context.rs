@@ -945,6 +945,48 @@ impl Context {
         self.vmm.set_access(va, size, access)
     }
 
+    /// Queries access permissions for `va` on `device`.
+    pub fn vmm_get_access(&self, va: u64, device: usize) -> Result<VmmAccessProt, RuntimeError> {
+        self.vmm.get_access(va, device)
+    }
+
+    /// Retains and returns the physical VMM handle backing `va`.
+    pub fn vmm_retain_handle(&self, va: u64) -> Result<u64, RuntimeError> {
+        self.vmm.retain_handle_at(va)
+    }
+
+    /// Exports a POSIX file descriptor (DMA-BUF) backing VMM physical handle `handle`.
+    pub fn vmm_export_shareable_fd(&self, handle: u64) -> Result<i32, RuntimeError> {
+        let (_dev, size) = self.vmm.physical_properties(handle)?;
+        if let Some(mapped_va) = self.vmm.first_mapped_va(handle) {
+            let exported = self.backend.export_dmabuf(self.device_index, mapped_va)?;
+            return Ok(exported.dmabuf_fd);
+        }
+        // Allocate temporary physical backing synced with shadow data so unmapped handles can be exported cleanly.
+        let backing_va = self.alloc(size)?;
+        if let Some(shadow) = self.vmm.read_shadow_slice(handle, 0, size) {
+            let _ = self.copy_htod(backing_va, &shadow);
+        }
+        let exported = self.backend.export_dmabuf(self.device_index, backing_va);
+        let _ = self.free(backing_va);
+        exported.map(|e| e.dmabuf_fd).map_err(RuntimeError::from)
+    }
+
+    /// Imports a POSIX file descriptor (DMA-BUF) as a VMM physical allocation handle.
+    pub fn vmm_import_shareable_fd(&self, fd: i32, size: usize) -> Result<u64, RuntimeError> {
+        let aligned = size.max(VMM_GRANULARITY).div_ceil(VMM_GRANULARITY) * VMM_GRANULARITY;
+        let base_va = self
+            .backend
+            .import_dmabuf(self.device_index, fd, aligned, VMM_GRANULARITY)?;
+        let handle = self.vmm_create_physical(aligned)?;
+        let mut bytes = vec![0u8; aligned];
+        if self.backend.copy_dtoh(self.device_index, &mut bytes, base_va).is_ok() {
+            self.vmm.write_shadow_slice(handle, 0, &bytes);
+        }
+        let _ = self.backend.close_imported_dmabuf(self.device_index, base_va);
+        Ok(handle)
+    }
+
     /// Reserves a VMM virtual address range.
     pub fn vmm_reserve(&self, size: usize, align: usize) -> Result<u64, RuntimeError> {
         let aligned_size = size.max(VMM_GRANULARITY).div_ceil(VMM_GRANULARITY) * VMM_GRANULARITY;

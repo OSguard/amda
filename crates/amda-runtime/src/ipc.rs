@@ -243,6 +243,7 @@ mod unix_scm {
                 "IPC recvmsg(SCM_RIGHTS) failed: {err}"
             )));
         }
+        #[allow(clippy::unnecessary_cast)]
         if (msg.msg_controllen as usize) < CMSG_DATA_LEN {
             return Err(RuntimeError::InvalidHandle("missing SCM_RIGHTS fd in IPC reply"));
         }

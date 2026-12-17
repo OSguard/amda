@@ -407,6 +407,7 @@ pub struct VmmPhysicalHandle {
     pub size: usize,
     pub device: usize,
     pub active_mappings: usize,
+    pub refcount: usize,
     pub released: bool,
     pub shadow_data: Mutex<Vec<u8>>,
 }
@@ -548,6 +549,7 @@ impl VmmRegistry {
                 size,
                 device,
                 active_mappings: 0,
+                refcount: 1,
                 released: false,
                 shadow_data: Mutex::new(Vec::new()),
             },
@@ -563,17 +565,78 @@ impl VmmRegistry {
                 "unknown VMM physical allocation handle".to_owned(),
             ));
         };
-        if phys.released {
+        if phys.released || phys.refcount == 0 {
             return Err(RuntimeError::InvalidArgument(
                 "VMM physical allocation handle already released".to_owned(),
             ));
         }
-        if phys.active_mappings == 0 {
-            st.physical_handles.remove(&handle);
-        } else {
-            phys.released = true;
+        phys.refcount = phys.refcount.saturating_sub(1);
+        if phys.refcount == 0 {
+            if phys.active_mappings == 0 {
+                st.physical_handles.remove(&handle);
+            } else {
+                phys.released = true;
+            }
         }
         Ok(())
+    }
+
+    /// Queries the access protection mapped at virtual address `va` on `device`.
+    pub fn get_access(&self, va: u64, device: usize) -> Result<VmmAccessProt, RuntimeError> {
+        let st = self.state.lock().expect("vmm registry lock");
+        let Some((&start, m)) = st.mappings.range(..=va).next_back() else {
+            return Ok(VmmAccessProt::None);
+        };
+        if va >= start.saturating_add(m.size as u64) {
+            return Ok(VmmAccessProt::None);
+        }
+        let Some(phys) = st.physical_handles.get(&m.handle) else {
+            return Ok(VmmAccessProt::None);
+        };
+        if phys.device != device {
+            return Ok(VmmAccessProt::None);
+        }
+        Ok(m.access)
+    }
+
+    /// Retains and returns the physical allocation handle backing virtual address `va`.
+    pub fn retain_handle_at(&self, va: u64) -> Result<u64, RuntimeError> {
+        let mut st = self.state.lock().expect("vmm registry lock");
+        let Some((&start, m)) = st.mappings.range(..=va).next_back() else {
+            return Err(RuntimeError::InvalidArgument(
+                "VMM virtual address is not mapped".to_owned(),
+            ));
+        };
+        if va >= start.saturating_add(m.size as u64) {
+            return Err(RuntimeError::InvalidArgument(
+                "VMM virtual address is not mapped".to_owned(),
+            ));
+        }
+        let handle = m.handle;
+        let phys = st.physical_handles.get_mut(&handle).ok_or_else(|| {
+            RuntimeError::InvalidArgument("unknown VMM physical allocation handle".to_owned())
+        })?;
+        phys.refcount = phys.refcount.saturating_add(1);
+        phys.released = false;
+        Ok(handle)
+    }
+
+    /// Returns `(device, size)` for a live physical VMM handle.
+    pub fn physical_properties(&self, handle: u64) -> Result<(usize, usize), RuntimeError> {
+        let st = self.state.lock().expect("vmm registry lock");
+        let phys = st.physical_handles.get(&handle).ok_or_else(|| {
+            RuntimeError::InvalidArgument("unknown VMM physical allocation handle".to_owned())
+        })?;
+        Ok((phys.device, phys.size))
+    }
+
+    /// Returns the first mapped virtual address backing `handle`, if currently mapped.
+    pub fn first_mapped_va(&self, handle: u64) -> Option<u64> {
+        let st = self.state.lock().expect("vmm registry lock");
+        st.mappings
+            .values()
+            .find(|m| m.handle == handle)
+            .map(|m| m.va_start)
     }
 
     /// Maps `[offset, offset + size)` of `handle` onto `[va, va + size)`.

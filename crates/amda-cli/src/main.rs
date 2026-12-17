@@ -137,6 +137,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("demo") => cmd_demo(),
         Some("diff") => cmd_diff(&args[1..]),
         Some("bench") => cmd_bench(&args[1..]),
+        Some("python-setup") => cmd_python_setup(&args[1..]),
         Some("--help" | "-h") | None => {
             print_usage();
             Ok(())
@@ -158,6 +159,7 @@ fn print_usage() {
     println!("  amda demo");
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
     println!("  amda bench [--iters 20] [--target gfx1100|gfx942]");
+    println!("  amda python-setup [--venv PATH] [--lib-dir PATH] [--dry-run]");
 }
 
 fn cmd_info() -> Result<(), String> {
@@ -2314,6 +2316,366 @@ fn cmd_profile(args: &[String]) -> Result<(), String> {
     Ok(())
 }
 
+fn discover_amda_lib_dir() -> Option<std::path::PathBuf> {
+    if let Ok(exe) = env::current_exe() {
+        if let Some(bin_dir) = exe.parent() {
+            let sibling_lib = bin_dir.join("../lib");
+            if sibling_lib.join("libamda_cuda.so").exists() {
+                return fs::canonicalize(&sibling_lib).ok().or(Some(sibling_lib));
+            }
+        }
+    }
+    for candidate in ["/opt/amda/lib", "/usr/local/lib/amda", "/usr/lib/amda"] {
+        let p = std::path::Path::new(candidate);
+        if p.join("libamda_cuda.so").exists() {
+            return Some(p.to_path_buf());
+        }
+    }
+    None
+}
+
+fn resolve_python_site_packages(venv_dir: Option<&std::path::Path>) -> Result<Vec<std::path::PathBuf>, String> {
+    let mut roots = Vec::new();
+    if let Some(venv) = venv_dir {
+        let lib_dir = venv.join("lib");
+        if lib_dir.is_dir() {
+            for ent in fs::read_dir(&lib_dir).map_err(|e| format!("read {}: {e}", lib_dir.display()))? {
+                let ent = ent.map_err(|e| e.to_string())?;
+                let sp = ent.path().join("site-packages");
+                if sp.is_dir() {
+                    roots.push(sp);
+                }
+            }
+        }
+        let direct_sp = venv.join("site-packages");
+        if direct_sp.is_dir() {
+            roots.push(direct_sp);
+        }
+        return Ok(roots);
+    }
+
+    if let Ok(venv_env) = env::var("VIRTUAL_ENV") {
+        if !venv_env.trim().is_empty() {
+            return resolve_python_site_packages(Some(std::path::Path::new(venv_env.trim())));
+        }
+    }
+    let out = process::Command::new("python3")
+        .args(["-c", "import sysconfig; print(sysconfig.get_path('platlib'))"])
+        .output()
+        .map_err(|e| format!("failed to invoke python3 to locate site-packages: {e}"))?;
+    if !out.status.success() {
+        return Err("python3 sysconfig lookup failed; pass --venv PATH explicitly".to_owned());
+    }
+    let platlib = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    if !platlib.is_empty() {
+        roots.push(std::path::PathBuf::from(platlib));
+    }
+    Ok(roots)
+}
+
+fn map_nvidia_soname_to_amda(file_name: &str) -> Option<&'static str> {
+    if file_name.starts_with("libcuda.so") {
+        Some("libcuda.so.1")
+    } else if file_name.starts_with("libcudart.so.13") {
+        Some("libcudart.so.13")
+    } else if file_name.starts_with("libcudart.so") {
+        Some("libcudart.so.12")
+    } else if file_name.starts_with("libcublasLt.so.13") {
+        Some("libcublasLt.so.13")
+    } else if file_name.starts_with("libcublasLt.so") {
+        Some("libcublasLt.so.12")
+    } else if file_name.starts_with("libcublas.so.13") {
+        Some("libcublas.so.13")
+    } else if file_name.starts_with("libcublas.so") {
+        Some("libcublas.so.12")
+    } else if file_name.starts_with("libnccl.so") {
+        Some("libnccl.so.2")
+    } else if file_name.starts_with("libnvrtc-builtins.so") {
+        Some("libnvrtc-builtins.so")
+    } else if file_name.starts_with("libnvrtc.so.13") {
+        Some("libnvrtc.so.13")
+    } else if file_name.starts_with("libnvrtc.so") {
+        Some("libnvrtc.so.12")
+    } else if file_name.starts_with("libcurand.so") {
+        Some("libcurand.so.10")
+    } else if file_name.starts_with("libcudnn") && file_name.contains(".so") {
+        Some("libcudnn.so.9")
+    } else if file_name.starts_with("libcusparseLt.so") {
+        Some("libcusparseLt.so.0")
+    } else if file_name.starts_with("libcusparse.so") {
+        Some("libcusparse.so.12")
+    } else if file_name.starts_with("libcusolver.so.12") {
+        Some("libcusolver.so.12")
+    } else if file_name.starts_with("libcusolver.so") {
+        Some("libcusolver.so.11")
+    } else if (file_name.starts_with("libcufft.so.12") || file_name.starts_with("libcufftw.so.12"))
+        && file_name.contains(".so")
+    {
+        Some("libcufft.so.12")
+    } else if file_name.starts_with("libcufft") && file_name.contains(".so") {
+        Some("libcufft.so.11")
+    } else if file_name.starts_with("libnvJitLink.so.13") {
+        Some("libnvJitLink.so.13")
+    } else if file_name.starts_with("libnvJitLink.so") {
+        Some("libnvJitLink.so.12")
+    } else if file_name.starts_with("libcufile") && file_name.contains(".so") {
+        Some("libcufile.so.0")
+    } else if file_name.starts_with("libcupti.so.13") {
+        Some("libcupti.so.13")
+    } else if file_name.starts_with("libcupti.so") {
+        Some("libcupti.so.12")
+    } else if file_name.starts_with("libnvToolsExt.so") {
+        Some("libnvToolsExt.so.1")
+    } else if file_name.starts_with("libnvshmem_host.so") {
+        Some("libnvshmem_host.so.3")
+    } else if file_name.starts_with("libnvidia-ml.so") {
+        Some("libnvidia-ml.so.1")
+    } else {
+        None
+    }
+}
+
+fn overlay_wheel_lib_dir(
+    lib_sub: &std::path::Path,
+    amda_lib_dir: &std::path::Path,
+    dry_run: bool,
+) -> Result<(usize, usize), String> {
+    let mut replaced = 0usize;
+    let mut skipped = 0usize;
+    if !lib_sub.is_dir() {
+        return Ok((0, 0));
+    }
+    for file_ent in fs::read_dir(lib_sub).map_err(|e| e.to_string())? {
+        let file_ent = file_ent.map_err(|e| e.to_string())?;
+        let path = file_ent.path();
+        if path.is_dir() {
+            continue;
+        }
+        let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+            continue;
+        };
+        if let Some(target_soname) = map_nvidia_soname_to_amda(fname) {
+            let target = amda_lib_dir.join(target_soname);
+            if !dry_run {
+                let _ = fs::remove_file(&path);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&target, &path).map_err(|e| {
+                    format!(
+                        "symlink {} -> {}: {e}",
+                        path.display(),
+                        target.display()
+                    )
+                })?;
+                #[cfg(not(unix))]
+                let _ = target;
+            }
+            replaced += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    Ok((replaced, skipped))
+}
+
+fn collect_lib_subdirs_recursive(root: &std::path::Path, depth: usize, out: &mut Vec<std::path::PathBuf>) {
+    if !root.is_dir() || depth == 0 {
+        return;
+    }
+    if root.file_name().and_then(|s| s.to_str()) == Some("lib") {
+        out.push(root.to_path_buf());
+    }
+    if let Ok(entries) = fs::read_dir(root) {
+        for ent in entries.filter_map(Result::ok) {
+            let p = ent.path();
+            if p.is_dir() {
+                collect_lib_subdirs_recursive(&p, depth - 1, out);
+            }
+        }
+    }
+}
+
+fn overlay_nvidia_wheels_in_dir(
+    site_packages_dir: &std::path::Path,
+    amda_lib_dir: &std::path::Path,
+    dry_run: bool,
+) -> Result<(usize, usize), String> {
+    let mut lib_dirs = Vec::new();
+    for top in ["nvidia", "cuda", "cuda_bindings", "nvshmem"] {
+        collect_lib_subdirs_recursive(&site_packages_dir.join(top), 4, &mut lib_dirs);
+    }
+    if let Ok(entries) = fs::read_dir(site_packages_dir) {
+        for ent in entries.filter_map(Result::ok) {
+            let name = ent.file_name();
+            let s = name.to_string_lossy();
+            if (s.starts_with("nvidia_") || s.starts_with("cuda_") || s.starts_with("nvshmem"))
+                && ent.path().is_dir()
+            {
+                collect_lib_subdirs_recursive(&ent.path(), 4, &mut lib_dirs);
+            }
+        }
+    }
+    lib_dirs.sort();
+    lib_dirs.dedup();
+    let mut replaced = 0usize;
+    let mut skipped = 0usize;
+    for dir in lib_dirs {
+        let (r, s) = overlay_wheel_lib_dir(&dir, amda_lib_dir, dry_run)?;
+        replaced += r;
+        skipped += s;
+    }
+    Ok((replaced, skipped))
+}
+
+fn inspect_torch_ptx_presence(site_packages_dir: &std::path::Path) -> Option<(usize, usize)> {
+    use std::io::Read;
+    let libtorch_cuda = site_packages_dir.join("torch/lib/libtorch_cuda.so");
+    let mut file = fs::File::open(&libtorch_cuda).ok()?;
+    let magic = 0xBA55_ED50u32.to_le_bytes();
+    let mut fatbins = 0usize;
+    let mut ptx = 0usize;
+    let mut buf = Vec::with_capacity(4 * 1024 * 1024);
+    let mut chunk = vec![0u8; 2 * 1024 * 1024];
+    loop {
+        let n = file.read(&mut chunk).ok()?;
+        if n == 0 && buf.is_empty() {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        let mut pos = 0usize;
+        let mut need_more = false;
+        while let Some(rel) = buf[pos..].windows(4).position(|w| w == magic) {
+            let idx = pos + rel;
+            if idx + 16 > buf.len() {
+                if n > 0 {
+                    buf.drain(..idx);
+                    need_more = true;
+                }
+                break;
+            }
+            let ver = u16::from_le_bytes([buf[idx + 4], buf[idx + 5]]);
+            let hsz = u16::from_le_bytes([buf[idx + 6], buf[idx + 7]]) as usize;
+            let fsz = u32::from_le_bytes([buf[idx + 8], buf[idx + 9], buf[idx + 10], buf[idx + 11]])
+                as usize;
+            if ver != 1 || hsz != 16 || fsz == 0 || fsz > 256 * 1024 * 1024 {
+                pos = idx + 4;
+                continue;
+            }
+            if idx + 16 + fsz > buf.len() {
+                if n > 0 {
+                    buf.drain(..idx);
+                    need_more = true;
+                }
+                break;
+            }
+            fatbins += 1;
+            let mut ep = idx + 16;
+            let end = ep + fsz;
+            while ep + 48 <= end {
+                let kind = u16::from_le_bytes([buf[ep], buf[ep + 1]]);
+                let ehdr =
+                    u32::from_le_bytes([buf[ep + 4], buf[ep + 5], buf[ep + 6], buf[ep + 7]])
+                        as usize;
+                let padded = u64::from_le_bytes([
+                    buf[ep + 8],
+                    buf[ep + 9],
+                    buf[ep + 10],
+                    buf[ep + 11],
+                    buf[ep + 12],
+                    buf[ep + 13],
+                    buf[ep + 14],
+                    buf[ep + 15],
+                ]) as usize;
+                if ehdr < 48 || ep + ehdr + padded > end {
+                    break;
+                }
+                if kind == 1 {
+                    ptx += 1;
+                }
+                ep += ehdr + padded;
+            }
+            pos = end;
+        }
+        if !need_more {
+            if n == 0 {
+                break;
+            }
+            let keep = buf.len().saturating_sub(16);
+            buf.drain(..keep);
+        }
+    }
+    Some((fatbins, ptx))
+}
+
+fn cmd_python_setup(args: &[String]) -> Result<(), String> {
+    let mut venv: Option<std::path::PathBuf> = None;
+    let mut lib_dir: Option<std::path::PathBuf> = None;
+    let mut dry_run = false;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--venv" => {
+                i += 1;
+                venv = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("--venv requires a path")?,
+                ));
+            }
+            "--lib-dir" => {
+                i += 1;
+                lib_dir = Some(std::path::PathBuf::from(
+                    args.get(i).ok_or("--lib-dir requires a path")?,
+                ));
+            }
+            "--dry-run" => dry_run = true,
+            other => return Err(format!("unknown python-setup option '{other}'")),
+        }
+        i += 1;
+    }
+
+    let resolved_lib = lib_dir
+        .or_else(discover_amda_lib_dir)
+        .ok_or("could not auto-detect AMDA lib directory; pass --lib-dir PATH")?;
+    let site_dirs = resolve_python_site_packages(venv.as_deref())?;
+    if site_dirs.is_empty() {
+        return Err("no site-packages directories found".to_owned());
+    }
+
+    let mut total_replaced = 0usize;
+    let mut total_skipped = 0usize;
+    for sp in &site_dirs {
+        let (rep, skip) = overlay_nvidia_wheels_in_dir(sp, &resolved_lib, dry_run)?;
+        total_replaced += rep;
+        total_skipped += skip;
+        println!(
+            "AMDA python-setup{}: scanned {} -> overlaid {} NVIDIA/CUDA libs ({} unrelated files kept)",
+            if dry_run { " [dry-run]" } else { "" },
+            sp.display(),
+            rep,
+            skip
+        );
+        if let Some((fatbins, ptx)) = inspect_torch_ptx_presence(sp) {
+            if ptx == 0 && fatbins > 0 {
+                eprintln!(
+                    "WARNING: {}/torch/lib/libtorch_cuda.so has 0 PTX entries across {} fatbins (SASS-only PyPI wheel). Install PyTorch nightly/cu130 (+PTX) or build with TORCH_CUDA_ARCH_LIST=\"8.9+PTX\".",
+                    sp.display(),
+                    fatbins
+                );
+            } else {
+                println!(
+                    "  Verified torch/lib/libtorch_cuda.so: {} fatbins, {} PTX entries ready.",
+                    fatbins, ptx
+                );
+            }
+        }
+    }
+    println!(
+        "Done (total overlaid={}, unrelated={}, amda_lib_dir={})",
+        total_replaced,
+        total_skipped,
+        resolved_lib.display()
+    );
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2409,6 +2771,59 @@ mod tests {
         match prev_aot {
             Some(v) => env::set_var("AMDA_AOT_BUNDLE", v),
             None => env::remove_var("AMDA_AOT_BUNDLE"),
+        }
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn cli_python_setup_overlays_nvidia_wheel_libs() {
+        let tmp = env::temp_dir().join(format!("amda_py_setup_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let venv = tmp.join("venv");
+        let nv_cublas = venv.join("lib/python3.12/site-packages/nvidia/cublas/lib");
+        let nv_cudnn = venv.join("lib/python3.12/site-packages/nvidia/cudnn/lib");
+        let cu13_dir = venv.join("lib/python3.12/site-packages/nvidia/cu13/lib");
+        let amda_lib = tmp.join("amda/lib");
+        fs::create_dir_all(&nv_cublas).unwrap();
+        fs::create_dir_all(&nv_cudnn).unwrap();
+        fs::create_dir_all(&cu13_dir).unwrap();
+        fs::create_dir_all(&amda_lib).unwrap();
+
+        fs::write(nv_cublas.join("libcublas.so.12"), b"stub").unwrap();
+        fs::write(nv_cublas.join("libcublasLt.so.12"), b"stub").unwrap();
+        fs::write(nv_cudnn.join("libcudnn_graph.so.9"), b"stub").unwrap();
+        fs::write(cu13_dir.join("libcudart.so.13"), b"stub").unwrap();
+        fs::write(amda_lib.join("libcublas.so.12"), b"amda").unwrap();
+        fs::write(amda_lib.join("libcublasLt.so.12"), b"amda").unwrap();
+        fs::write(amda_lib.join("libcudnn.so.9"), b"amda").unwrap();
+        fs::write(amda_lib.join("libcudart.so.13"), b"amda").unwrap();
+
+        cmd_python_setup(&[
+            "--venv".to_owned(),
+            venv.to_string_lossy().into_owned(),
+            "--lib-dir".to_owned(),
+            amda_lib.to_string_lossy().into_owned(),
+        ])
+        .expect("python-setup should succeed");
+
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                fs::read_link(nv_cublas.join("libcublas.so.12")).unwrap(),
+                amda_lib.join("libcublas.so.12")
+            );
+            assert_eq!(
+                fs::read_link(nv_cublas.join("libcublasLt.so.12")).unwrap(),
+                amda_lib.join("libcublasLt.so.12")
+            );
+            assert_eq!(
+                fs::read_link(nv_cudnn.join("libcudnn_graph.so.9")).unwrap(),
+                amda_lib.join("libcudnn.so.9")
+            );
+            assert_eq!(
+                fs::read_link(cu13_dir.join("libcudart.so.13")).unwrap(),
+                amda_lib.join("libcudart.so.13")
+            );
         }
         let _ = fs::remove_dir_all(&tmp);
     }

@@ -2386,7 +2386,7 @@ impl DeviceBackend for MockBackend {
             .range(..=ptr)
             .next_back()
             .filter(|(&b, r)| (ptr - b) < r.len() as u64)
-            .ok_or_else(|| HalError::InvalidHandle("mock allocation for DMA-BUF export"))?;
+            .ok_or(HalError::InvalidHandle("mock allocation for DMA-BUF export"))?;
         let offset = (ptr - base_va) as usize;
         let bo_size = region.len();
         let data = region.clone();

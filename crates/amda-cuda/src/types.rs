@@ -14,11 +14,14 @@ pub type CUevent = *mut c_void;
 pub type CUgraph = *mut c_void;
 pub type CUgraphNode = *mut c_void;
 pub type CUgraphExec = *mut c_void;
+pub type CUmemoryPool = *mut c_void;
+pub type CUlinkState = *mut c_void;
 pub type CudaStreamT = *mut c_void;
 pub type CudaEventT = *mut c_void;
 pub type CudaGraphT = *mut c_void;
 pub type CudaGraphExecT = *mut c_void;
 pub type CudaGraphNodeT = *mut c_void;
+pub type CudaMemPoolT = *mut c_void;
 
 /// CUDA Driver API result code (`CUresult`).
 #[allow(non_camel_case_types)]
@@ -31,12 +34,14 @@ pub enum CUresult {
     CUDA_ERROR_NOT_INITIALIZED = 3,
     CUDA_ERROR_INVALID_IMAGE = 200,
     CUDA_ERROR_INVALID_CONTEXT = 201,
+    CUDA_ERROR_NO_BINARY_FOR_GPU = 209,
     CUDA_ERROR_INVALID_HANDLE = 400,
     CUDA_ERROR_NOT_FOUND = 500,
     CUDA_ERROR_NOT_READY = 600,
     CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED = 704,
     CUDA_ERROR_PEER_ACCESS_NOT_ENABLED = 705,
     CUDA_ERROR_LAUNCH_FAILED = 719,
+    CUDA_ERROR_NOT_SUPPORTED = 801,
     CUDA_ERROR_STREAM_CAPTURE_UNSUPPORTED = 900,
     CUDA_ERROR_STREAM_CAPTURE_INVALIDATED = 901,
     CUDA_ERROR_UNKNOWN = 999,
@@ -52,11 +57,13 @@ pub enum CudaErrorT {
     CudaErrorInitializationError = 3,
     CudaErrorInvalidDeviceFunction = 98,
     CudaErrorInvalidDevice = 101,
+    CudaErrorNoKernelImageForDevice = 209,
     CudaErrorInvalidResourceHandle = 400,
     CudaErrorNotReady = 600,
     CudaErrorPeerAccessAlreadyEnabled = 704,
     CudaErrorPeerAccessNotEnabled = 705,
     CudaErrorLaunchFailure = 719,
+    CudaErrorNotSupported = 801,
     CudaErrorStreamCaptureUnsupported = 900,
     CudaErrorStreamCaptureInvalidated = 901,
     CudaErrorUnknown = 999,
@@ -1025,5 +1032,98 @@ pub struct CudaLaunchConfigT {
     pub stream: CudaStreamT,
     pub attrs: *mut c_void,
     pub numAttrs: c_uint,
+}
+
+/// 64-byte opaque CUDA IPC memory handle (`CUipcMemHandle` / `cudaIpcMemHandle_t`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
+pub struct CUipcMemHandle {
+    pub reserved: [core::ffi::c_char; 64],
+}
+
+impl Default for CUipcMemHandle {
+    fn default() -> Self {
+        Self { reserved: [0; 64] }
+    }
+}
+
+pub type CudaIpcMemHandleT = CUipcMemHandle;
+
+/// 64-byte opaque CUDA IPC event handle (`CUipcEventHandle` / `cudaIpcEventHandle_t`).
+pub type CUipcEventHandle = CUipcMemHandle;
+pub type CudaIpcEventHandleT = CUipcEventHandle;
+
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    assert!(core::mem::size_of::<CUipcMemHandle>() == 64);
+};
+
+/// CUDA Memory Pool creation properties (`cudaMemPoolProps`).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaMemPoolProps {
+    pub allocType: CUmemAllocationType,
+    pub handleTypes: CUmemAllocationHandleType,
+    pub location: CUmemLocation,
+    pub win32SecurityAttributes: *mut c_void,
+    pub maxSize: usize,
+    pub reserved: [u8; 56],
+}
+
+/// Parameters for `cudaGraphAddMemsetNode` (`cudaMemsetParams`).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaMemsetParams {
+    pub dst: *mut c_void,
+    pub pitch: usize,
+    pub value: c_uint,
+    pub elementSize: c_uint,
+    pub width: usize,
+    pub height: usize,
+}
+
+/// Parameters for `cudaGraphAddMemcpyNode` (`cudaMemcpy3DParms`, public ABI subset).
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaPitchedPtr {
+    pub ptr: *mut c_void,
+    pub pitch: usize,
+    pub xsize: usize,
+    pub ysize: usize,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaPos {
+    pub x: usize,
+    pub y: usize,
+    pub z: usize,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaExtent {
+    pub width: usize,
+    pub height: usize,
+    pub depth: usize,
+}
+
+#[allow(non_snake_case)]
+#[derive(Debug, Clone, Copy)]
+#[repr(C)]
+pub struct CudaMemcpy3DParms {
+    pub srcArray: *mut c_void,
+    pub srcPos: CudaPos,
+    pub srcPtr: CudaPitchedPtr,
+    pub dstArray: *mut c_void,
+    pub dstPos: CudaPos,
+    pub dstPtr: CudaPitchedPtr,
+    pub extent: CudaExtent,
+    pub kind: CudaMemcpyKind,
 }
 

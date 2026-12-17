@@ -641,19 +641,19 @@ thread_local! {
 }
 
 fn current_ctx_id() -> Option<usize> {
-    CTX_STACK.with(|st| st.borrow().last().copied())
+    CTX_STACK.try_with(|st| st.borrow().last().copied()).ok().flatten()
 }
 
 fn push_ctx_id(id: usize) {
-    CTX_STACK.with(|st| st.borrow_mut().push(id));
+    let _ = CTX_STACK.try_with(|st| st.borrow_mut().push(id));
 }
 
 fn pop_ctx_id() -> Option<usize> {
-    CTX_STACK.with(|st| st.borrow_mut().pop())
+    CTX_STACK.try_with(|st| st.borrow_mut().pop()).ok().flatten()
 }
 
 fn set_current_ctx_id(id: Option<usize>) {
-    CTX_STACK.with(|st| {
+    let _ = CTX_STACK.try_with(|st| {
         let mut v = st.borrow_mut();
         match id {
             Some(ctx) => {
@@ -671,7 +671,7 @@ fn set_current_ctx_id(id: Option<usize>) {
 }
 
 fn remove_ctx_from_stack(id: usize) {
-    CTX_STACK.with(|st| st.borrow_mut().retain(|&x| x != id));
+    let _ = CTX_STACK.try_with(|st| st.borrow_mut().retain(|&x| x != id));
 }
 
 fn global() -> &'static Mutex<GlobalState> {
@@ -3154,8 +3154,22 @@ fn pointer_get_attribute_impl(
         return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
     }
     let dev_match = is_device_ptr(ptr);
-    let pinned_host = dev_match.is_none() && crate::runtime::is_pinned_host_ptr(ptr as usize);
-    if dev_match.is_none() && !pinned_host {
+    let ctx_opt = if dev_match.is_none() {
+        current_context().ok().map(|(_, c)| c).or_else(|| {
+            GLOBAL
+                .get()
+                .and_then(|lock| lock.lock().ok())
+                .and_then(|g| g.contexts.values().next().cloned())
+        })
+    } else {
+        None
+    };
+    let pinned_attrs = if dev_match.is_none() {
+        crate::runtime::resolve_pinned_host_attributes(ctx_opt.as_ref(), ptr as usize)
+    } else {
+        None
+    };
+    if dev_match.is_none() && pinned_attrs.is_none() {
         return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
     }
     unsafe {
@@ -3175,10 +3189,14 @@ fn pointer_get_attribute_impl(
                 };
             }
             CU_POINTER_ATTRIBUTE_DEVICE_POINTER => {
-                *(data as *mut CUdeviceptr) = if dev_match.is_some() { ptr } else { 0 };
+                *(data as *mut CUdeviceptr) = if dev_match.is_some() {
+                    ptr
+                } else {
+                    pinned_attrs.map(|(_, d)| d as CUdeviceptr).unwrap_or(0)
+                };
             }
             CU_POINTER_ATTRIBUTE_HOST_POINTER => {
-                *(data as *mut usize) = if pinned_host { ptr as usize } else { 0 };
+                *(data as *mut usize) = pinned_attrs.map(|(h, _)| h as usize).unwrap_or(0);
             }
             CU_POINTER_ATTRIBUTE_DEVICE_ORDINAL => {
                 *(data as *mut c_int) = dev_match

@@ -57,6 +57,7 @@ pub enum CudaErrorT {
     CudaErrorInitializationError = 3,
     CudaErrorInvalidDeviceFunction = 98,
     CudaErrorInvalidDevice = 101,
+    CudaErrorInvalidKernelImage = 200,
     CudaErrorNoKernelImageForDevice = 209,
     CudaErrorInvalidResourceHandle = 400,
     CudaErrorNotReady = 600,

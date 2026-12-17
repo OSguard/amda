@@ -92,33 +92,8 @@ fn device_flags_map() -> &'static Mutex<HashMap<usize, c_uint>> {
     DEVICE_FLAGS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-pub(crate) fn is_pinned_host_ptr(addr: usize) -> bool {
-    if addr == 0 {
-        return false;
-    }
-    if let Some(lock) = PINNED_HOST_ALLOCS.get() {
-        if let Ok(map) = lock.lock() {
-            for (&base, entry) in &*map {
-                if addr >= base && addr < base.saturating_add(entry.req_size) {
-                    return true;
-                }
-            }
-        }
-    }
-    if let Some(lock) = REGISTERED_HOST_RANGES.get() {
-        if let Ok(map) = lock.lock() {
-            for (&base, entry) in &*map {
-                if addr >= base && addr < base.saturating_add(entry.size) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Resolves an aliased `USERPTR` device pointer (`gpu_va != host_addr`) back to `(host_ptr, gpu_ptr)`.
-fn resolve_pinned_host_attributes(
+pub(crate) fn resolve_pinned_host_attributes(
     ctx: Option<&Arc<Context>>,
     addr: usize,
 ) -> Option<(*mut c_void, *mut c_void)> {
@@ -619,6 +594,22 @@ thread_local! {
     static CAPTURE_MODE: Cell<CudaStreamCaptureMode> = const { Cell::new(CudaStreamCaptureMode::cudaStreamCaptureModeGlobal) };
 }
 
+fn current_device_tls() -> c_int {
+    CURRENT_DEVICE.try_with(Cell::get).unwrap_or(0)
+}
+
+fn set_current_device_tls(dev: c_int) {
+    let _ = CURRENT_DEVICE.try_with(|c| c.set(dev));
+}
+
+fn last_error_tls() -> CudaErrorT {
+    LAST_ERROR.try_with(Cell::get).unwrap_or(CudaErrorT::CudaSuccess)
+}
+
+fn set_last_error_tls(err: CudaErrorT) {
+    let _ = LAST_ERROR.try_with(|c| c.set(err));
+}
+
 fn map_cu_result(res: CUresult) -> CudaErrorT {
     match res {
         CUresult::CUDA_SUCCESS => CudaErrorT::CudaSuccess,
@@ -626,6 +617,7 @@ fn map_cu_result(res: CUresult) -> CudaErrorT {
         CUresult::CUDA_ERROR_OUT_OF_MEMORY => CudaErrorT::CudaErrorMemoryAllocation,
         CUresult::CUDA_ERROR_NOT_INITIALIZED => CudaErrorT::CudaErrorInitializationError,
         CUresult::CUDA_ERROR_NO_BINARY_FOR_GPU => CudaErrorT::CudaErrorNoKernelImageForDevice,
+        CUresult::CUDA_ERROR_INVALID_IMAGE => CudaErrorT::CudaErrorInvalidKernelImage,
         CUresult::CUDA_ERROR_INVALID_HANDLE => CudaErrorT::CudaErrorInvalidResourceHandle,
         CUresult::CUDA_ERROR_NOT_READY => CudaErrorT::CudaErrorNotReady,
         CUresult::CUDA_ERROR_PEER_ACCESS_ALREADY_ENABLED => {
@@ -653,13 +645,13 @@ where
         Err(_) => CudaErrorT::CudaErrorUnknown,
     };
     if res != CudaErrorT::CudaSuccess {
-        LAST_ERROR.set(res);
+        set_last_error_tls(res);
     }
     res
 }
 
 fn ensure_runtime_ctx_arc() -> Result<Arc<Context>, CudaErrorT> {
-    let dev = CURRENT_DEVICE.get();
+    let dev = current_device_tls();
     if dev < 0 {
         return Err(CudaErrorT::CudaErrorInvalidDevice);
     }
@@ -811,7 +803,7 @@ pub extern "C" fn cudaSetDevice(device: c_int) -> CudaErrorT {
         if device >= count {
             return CudaErrorT::CudaErrorInvalidDevice;
         }
-        CURRENT_DEVICE.set(device);
+        set_current_device_tls(device);
         match ensure_initialized_and_context(device as usize) {
             Ok(_) => CudaErrorT::CudaSuccess,
             Err(e) => map_cu_result(e),
@@ -829,7 +821,7 @@ pub extern "C" fn cudaGetDevice(device: *mut c_int) -> CudaErrorT {
             return e;
         }
         unsafe {
-            *device = CURRENT_DEVICE.get();
+            *device = current_device_tls();
         }
         CudaErrorT::CudaSuccess
     })
@@ -1273,7 +1265,7 @@ pub extern "C" fn cudaPointerGetAttributes(
         {
             CudaPointerAttributes {
                 type_: CudaMemoryType::cudaMemoryTypeHost,
-                device: CURRENT_DEVICE.get().max(0),
+                device: current_device_tls().max(0),
                 devicePointer: d_ptr,
                 hostPointer: h_ptr,
             }
@@ -1479,7 +1471,7 @@ pub extern "C" fn cudaMemGetInfo(free: *mut usize, total: *mut usize) -> CudaErr
 #[no_mangle]
 pub extern "C" fn cudaDeviceSynchronize() -> CudaErrorT {
     rt_try(|| {
-        let dev = CURRENT_DEVICE.get().max(0) as usize;
+        let dev = current_device_tls().max(0) as usize;
         let ctx = match ensure_initialized_and_context(dev) {
             Ok(c) => c,
             Err(e) => return map_cu_result(e),
@@ -1697,7 +1689,7 @@ pub extern "C" fn cudaSetDeviceFlags(flags: c_uint) -> CudaErrorT {
         if (flags & !0x1F) != 0 {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        let dev = CURRENT_DEVICE.get().max(0) as usize;
+        let dev = current_device_tls().max(0) as usize;
         device_flags_map()
             .lock()
             .expect("device flags lock")
@@ -1712,7 +1704,7 @@ pub extern "C" fn cudaGetDeviceFlags(flags: *mut c_uint) -> CudaErrorT {
         if flags.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        let dev = CURRENT_DEVICE.get().max(0) as usize;
+        let dev = current_device_tls().max(0) as usize;
         let val = device_flags_map()
             .lock()
             .expect("device flags lock")
@@ -2317,6 +2309,7 @@ pub extern "C" fn cudaGetErrorName(error: CudaErrorT) -> *const c_char {
         CudaErrorT::CudaErrorInitializationError => b"cudaErrorInitializationError\0",
         CudaErrorT::CudaErrorInvalidDeviceFunction => b"cudaErrorInvalidDeviceFunction\0",
         CudaErrorT::CudaErrorInvalidDevice => b"cudaErrorInvalidDevice\0",
+        CudaErrorT::CudaErrorInvalidKernelImage => b"cudaErrorInvalidKernelImage\0",
         CudaErrorT::CudaErrorNoKernelImageForDevice => b"cudaErrorNoKernelImageForDevice\0",
         CudaErrorT::CudaErrorInvalidResourceHandle => b"cudaErrorInvalidResourceHandle\0",
         CudaErrorT::CudaErrorNotReady => b"cudaErrorNotReady\0",
@@ -2333,14 +2326,14 @@ pub extern "C" fn cudaGetErrorName(error: CudaErrorT) -> *const c_char {
 
 #[no_mangle]
 pub extern "C" fn cudaGetLastError() -> CudaErrorT {
-    let err = LAST_ERROR.get();
-    LAST_ERROR.set(CudaErrorT::CudaSuccess);
+    let err = last_error_tls();
+    set_last_error_tls(CudaErrorT::CudaSuccess);
     err
 }
 
 #[no_mangle]
 pub extern "C" fn cudaPeekAtLastError() -> CudaErrorT {
-    LAST_ERROR.get()
+    last_error_tls()
 }
 
 #[no_mangle]
@@ -2352,6 +2345,7 @@ pub extern "C" fn cudaGetErrorString(error: CudaErrorT) -> *const c_char {
         CudaErrorT::CudaErrorInitializationError => b"initialization error\0",
         CudaErrorT::CudaErrorInvalidDeviceFunction => b"invalid device function\0",
         CudaErrorT::CudaErrorInvalidDevice => b"invalid device ordinal\0",
+        CudaErrorT::CudaErrorInvalidKernelImage => b"device kernel image is invalid\0",
         CudaErrorT::CudaErrorNoKernelImageForDevice => {
             b"no kernel image is available for execution on the device\0"
         }
@@ -3223,7 +3217,7 @@ pub extern "C" fn cudaMemcpyPeerAsync(
         if dst.is_null() || src.is_null() {
             return CudaErrorT::CudaErrorInvalidValue;
         }
-        let prev_dev = CURRENT_DEVICE.with(Cell::get);
+        let prev_dev = current_device_tls();
         let src_ctx = match ensure_initialized_and_context(srcDevice as usize) {
             Ok(c) => c,
             Err(e) => return map_cu_result(e),

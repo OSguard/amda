@@ -2221,7 +2221,10 @@ impl Context {
                 .checked_mul(block_dim[2])
                 .ok_or_else(|| RuntimeError::InvalidArgument("grid_size_z overflow".to_owned()))?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            group_segment_size: crate::module::effective_group_segment_size(
+                active_meta.group_segment_fixed_size,
+                shared_mem,
+            ),
             kernel_object: active_handle.0,
             kernarg_address: kernarg_ptr,
             reserved2: 0,
@@ -2333,7 +2336,10 @@ impl Context {
             grid_size_y: grid_size(grid_dim[1], block_dim[1], "y")?,
             grid_size_z: grid_size(grid_dim[2], block_dim[2], "z")?,
             private_segment_size: active_meta.private_segment_fixed_size,
-            group_segment_size: shared_mem.max(active_meta.group_segment_fixed_size),
+            group_segment_size: crate::module::effective_group_segment_size(
+                active_meta.group_segment_fixed_size,
+                shared_mem,
+            ),
             kernel_object: active_handle.0,
             kernarg_address: 0,
             reserved2: 0,

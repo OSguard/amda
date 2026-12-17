@@ -119,8 +119,19 @@ enum EmitKind {
 }
 
 fn main() {
-    let args: Vec<String> = env::args().skip(1).collect();
-    if let Err(msg) = run(&args) {
+    let mut raw_args = env::args();
+    let argv0 = raw_args.next().unwrap_or_default();
+    let args: Vec<String> = raw_args.collect();
+    let prog_name = std::path::Path::new(&argv0)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("");
+    let res = if prog_name.starts_with("ptxas") {
+        cmd_ptxas(&args)
+    } else {
+        run(&args)
+    };
+    if let Err(msg) = res {
         eprintln!("amda error: {msg}");
         process::exit(1);
     }
@@ -133,6 +144,7 @@ fn run(args: &[String]) -> Result<(), String> {
         Some("profile") => cmd_profile(&args[1..]),
         Some("cc" | "nvcc") => cmd_cc(&args[1..]),
         Some("compile") => cmd_compile(&args[1..]),
+        Some("ptxas") => cmd_ptxas(&args[1..]),
         Some("bundle") => cmd_bundle(&args[1..]),
         Some("demo") => cmd_demo(),
         Some("diff") => cmd_diff(&args[1..]),
@@ -155,6 +167,7 @@ fn print_usage() {
     println!("  amda profile [--json out.json] -- <command> [args...]");
     println!("  amda cc <file.cu...> [-o out] [-c | -shared | --emit-fatbin | --emit-hsaco | --emit-ptx] [--mode hybrid|amdgpu|ptx] [--targets gfx942,gfx1100]");
     println!("  amda compile <file.ptx> [--target gfx1100|gfx942|gfx1151|gfx1201] [--tier auto|0|1] [--emit asm|llvm|ir|hsaco]");
+    println!("  amda ptxas [ptxas options] <file.ptx> -o <out.o>");
     println!("  amda bundle [--builtin | --from-binary <file> | --from-cache <dir> | --inspect <file.amda-aot>] [--targets gfx942,gfx1100,gfx1151,gfx1201] [-o out.amda-aot]");
     println!("  amda demo");
     println!("  amda diff [--lhs gfx1100] [--rhs gfx942]");
@@ -2119,7 +2132,7 @@ fn cmd_doctor() -> Result<(), String> {
     let rt = Runtime::new().map_err(|e| format!("Runtime::new failed: {e}"))?;
     let devs = rt.devices();
     let total_vram_mib: u64 = devs.iter().map(|d| d.vram_bytes / (1024 * 1024)).sum();
-    let watchdog = env::var("AMDA_WATCHDOG_MS").unwrap_or_else(|_| "5000 (default)".to_owned());
+    let watchdog = env::var("AMDA_WATCHDOG_MS").unwrap_or_else(|_| "30000 (default)".to_owned());
     println!("\n[2] GPU Topology & Fault Isolation");
     println!(
         "  Discovered GPUs : {} (total VRAM: {:.2} GiB)",
@@ -2606,6 +2619,153 @@ fn inspect_torch_ptx_presence(site_packages_dir: &std::path::Path) -> Option<(us
     Some((fatbins, ptx))
 }
 
+fn resolve_ptxas_target() -> Result<IsaTarget, String> {
+    if let Ok(t) = env::var("AMDA_TARGET") {
+        let trimmed = t.trim();
+        if !trimmed.is_empty() {
+            return IsaTarget::from_str(trimmed).map_err(|e| e.to_string());
+        }
+    }
+    if let Ok(rt) = Runtime::new() {
+        if let Some(dev) = rt
+            .devices()
+            .iter()
+            .find(|d| d.backend_name != "mock-virtual-gpu")
+        {
+            return Ok(dev.isa);
+        }
+    }
+    Ok(IsaTarget::Gfx942)
+}
+
+fn cmd_ptxas(args: &[String]) -> Result<(), String> {
+    if args.iter().any(|a| a == "--version" || a == "-V") {
+        println!("ptxas: NVIDIA (R) Ptx optimizing assembler (AMDA clean-room backend)");
+        println!("Built on 2026-01-01");
+        println!("Cuda compilation tools, release 12.9, V12.9.86");
+        return Ok(());
+    }
+
+    let mut input_path: Option<String> = None;
+    let mut output_path = std::path::PathBuf::from("elf.o");
+    let mut verbose = false;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        let a = args[i].as_str();
+        match a {
+            "-o" | "--output-file" => {
+                i += 1;
+                let p = args.get(i).ok_or_else(|| format!("missing path after {a}"))?;
+                output_path = std::path::PathBuf::from(p);
+            }
+            _ if a.starts_with("--output-file=") => {
+                output_path = std::path::PathBuf::from(&a["--output-file=".len()..]);
+            }
+            "-v" | "--verbose" => verbose = true,
+            "--opt-level"
+            | "-O"
+            | "--gpu-name"
+            | "-arch"
+            | "--maxrregcount"
+            | "-maxrregcount"
+            | "--regAllocOptLevel"
+            | "-regAllocOptLevel"
+            | "--fmad"
+            | "-fmad"
+            | "--machine"
+            | "-m"
+            | "--key"
+            | "-k"
+            | "-I"
+            | "-D" => {
+                // Consume option argument and ignore NVIDIA-specific tuning flags cleanly.
+                i += 1;
+            }
+            _ if a.starts_with('-') => {}
+            pos => {
+                if input_path.is_none() {
+                    input_path = Some(pos.to_owned());
+                }
+            }
+        }
+        i += 1;
+    }
+
+    let ptx_file = input_path.ok_or_else(|| "ptxas: missing input .ptx file".to_owned())?;
+    let ptx_src =
+        fs::read_to_string(&ptx_file).map_err(|e| format!("ptxas: read '{ptx_file}': {e}"))?;
+    let target = resolve_ptxas_target()?;
+    let art = Compiler::new()
+        .compile_ptx_with_policy(&ptx_src, target, TierPolicy::Auto)
+        .map_err(|e| format!("ptxas: {e}"))?;
+
+    if let Some(parent) = output_path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = fs::create_dir_all(parent);
+        }
+    }
+    fs::write(&output_path, &art.hsaco)
+        .map_err(|e| format!("ptxas: write '{}': {e}", output_path.display()))?;
+
+    if verbose {
+        eprintln!(
+            "ptxas info : AMDA compiled {} kernel(s) for {} ({} bytes)",
+            art.ir.kernels.len(),
+            target,
+            art.hsaco.len()
+        );
+    }
+    Ok(())
+}
+
+fn discover_amda_bin_path(resolved_lib: &std::path::Path) -> Option<std::path::PathBuf> {
+    let sibling_bin = resolved_lib.join("../bin/amda");
+    if sibling_bin.is_file() {
+        return fs::canonicalize(&sibling_bin).ok().or(Some(sibling_bin));
+    }
+    for candidate in ["/opt/amda/bin/amda", "/usr/local/bin/amda", "/usr/bin/amda"] {
+        let p = std::path::Path::new(candidate);
+        if p.is_file() {
+            return Some(p.to_path_buf());
+        }
+    }
+    if let Ok(exe) = env::current_exe() {
+        if exe.is_file() {
+            return Some(exe);
+        }
+    }
+    None
+}
+
+fn overlay_triton_ptxas_in_dir(
+    site_packages_dir: &std::path::Path,
+    amda_bin: &std::path::Path,
+    dry_run: bool,
+) -> Result<usize, String> {
+    let triton_bin = site_packages_dir.join("triton/backends/nvidia/bin");
+    if !triton_bin.is_dir() {
+        return Ok(0);
+    }
+    let mut replaced = 0usize;
+    for tool in ["ptxas", "ptxas-blackwell"] {
+        let p = triton_bin.join(tool);
+        if p.exists() || fs::symlink_metadata(&p).is_ok() {
+            if !dry_run {
+                let _ = fs::remove_file(&p);
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(amda_bin, &p).map_err(|e| {
+                    format!("symlink {} -> {}: {e}", p.display(), amda_bin.display())
+                })?;
+                #[cfg(not(unix))]
+                let _ = amda_bin;
+            }
+            replaced += 1;
+        }
+    }
+    Ok(replaced)
+}
+
 fn cmd_python_setup(args: &[String]) -> Result<(), String> {
     let mut venv: Option<std::path::PathBuf> = None;
     let mut lib_dir: Option<std::path::PathBuf> = None;
@@ -2634,22 +2794,31 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
     let resolved_lib = lib_dir
         .or_else(discover_amda_lib_dir)
         .ok_or("could not auto-detect AMDA lib directory; pass --lib-dir PATH")?;
+    let resolved_bin = discover_amda_bin_path(&resolved_lib);
     let site_dirs = resolve_python_site_packages(venv.as_deref())?;
     if site_dirs.is_empty() {
         return Err("no site-packages directories found".to_owned());
     }
 
     let mut total_replaced = 0usize;
+    let mut total_ptxas = 0usize;
     let mut total_skipped = 0usize;
     for sp in &site_dirs {
         let (rep, skip) = overlay_nvidia_wheels_in_dir(sp, &resolved_lib, dry_run)?;
+        let ptxas_rep = if let Some(bin_path) = &resolved_bin {
+            overlay_triton_ptxas_in_dir(sp, bin_path, dry_run)?
+        } else {
+            0
+        };
         total_replaced += rep;
+        total_ptxas += ptxas_rep;
         total_skipped += skip;
         println!(
-            "AMDA python-setup{}: scanned {} -> overlaid {} NVIDIA/CUDA libs ({} unrelated files kept)",
+            "AMDA python-setup{}: scanned {} -> overlaid {} NVIDIA/CUDA libs + {} Triton ptxas tool(s) ({} unrelated files kept)",
             if dry_run { " [dry-run]" } else { "" },
             sp.display(),
             rep,
+            ptxas_rep,
             skip
         );
         if let Some((fatbins, ptx)) = inspect_torch_ptx_presence(sp) {
@@ -2668,8 +2837,9 @@ fn cmd_python_setup(args: &[String]) -> Result<(), String> {
         }
     }
     println!(
-        "Done (total overlaid={}, unrelated={}, amda_lib_dir={})",
+        "Done (total overlaid={}, triton_ptxas={}, unrelated={}, amda_lib_dir={})",
         total_replaced,
+        total_ptxas,
         total_skipped,
         resolved_lib.display()
     );
@@ -2798,6 +2968,15 @@ mod tests {
         fs::write(amda_lib.join("libcudnn.so.9"), b"amda").unwrap();
         fs::write(amda_lib.join("libcudart.so.13"), b"amda").unwrap();
 
+        let triton_bin = venv.join("lib/python3.12/site-packages/triton/backends/nvidia/bin");
+        let amda_bin_dir = tmp.join("amda/bin");
+        let amda_bin = amda_bin_dir.join("amda");
+        fs::create_dir_all(&triton_bin).unwrap();
+        fs::create_dir_all(&amda_bin_dir).unwrap();
+        fs::write(triton_bin.join("ptxas"), b"stub").unwrap();
+        fs::write(triton_bin.join("ptxas-blackwell"), b"stub").unwrap();
+        fs::write(&amda_bin, b"amda").unwrap();
+
         cmd_python_setup(&[
             "--venv".to_owned(),
             venv.to_string_lossy().into_owned(),
@@ -2808,6 +2987,15 @@ mod tests {
 
         #[cfg(unix)]
         {
+            let expected_bin = fs::canonicalize(&amda_bin).unwrap();
+            assert_eq!(
+                fs::read_link(triton_bin.join("ptxas")).unwrap(),
+                expected_bin
+            );
+            assert_eq!(
+                fs::read_link(triton_bin.join("ptxas-blackwell")).unwrap(),
+                expected_bin
+            );
             assert_eq!(
                 fs::read_link(nv_cublas.join("libcublas.so.12")).unwrap(),
                 amda_lib.join("libcublas.so.12")
@@ -2825,6 +3013,27 @@ mod tests {
                 amda_lib.join("libcudart.so.13")
             );
         }
+
+        // Verify cmd_ptxas compiles PTX to HSACO ELF64 (or prints version cleanly).
+        cmd_ptxas(&["--version".to_owned()]).expect("ptxas --version");
+        let ptx_in = tmp.join("triton_add.ptx");
+        let cubin_out = tmp.join("triton_add.o");
+        fs::write(&ptx_in, DEMO_VECTOR_ADD_PTX.trim_end_matches('\0')).unwrap();
+        cmd_ptxas(&[
+            "-lineinfo".to_owned(),
+            "--opt-level".to_owned(),
+            "3".to_owned(),
+            "--regAllocOptLevel=2".to_owned(),
+            "--gpu-name=sm_89".to_owned(),
+            ptx_in.to_string_lossy().into_owned(),
+            "-o".to_owned(),
+            cubin_out.to_string_lossy().into_owned(),
+        ])
+        .expect("ptxas compile PTX -> HSACO ELF64");
+        let hsaco = fs::read(&cubin_out).unwrap();
+        let parsed = parse_hsaco(&hsaco).expect("ptxas output must be valid HSACO ELF64");
+        assert!(!parsed.kernels.is_empty());
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }

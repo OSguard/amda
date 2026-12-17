@@ -310,7 +310,9 @@ impl LoadedModule {
             if let Some(ptx_src) = maybe_ptx {
                 if !compiler.has_tier1_aot_or_cached(isa, ptx_src.as_bytes()) {
                     let entries = scan_ptx_entries_fast(ptx_src);
-                    if entries.len() > LAZY_PTX_KERNEL_THRESHOLD {
+                    if entries.len() > LAZY_PTX_KERNEL_THRESHOLD
+                        || (entries.len() > 1 && ptx_src.len() > 256 * 1024)
+                    {
                         let module_digest = sha256(ptx_src.as_bytes());
                         let policy = TierPolicy::from_env();
                         let tier = match policy {
@@ -647,6 +649,17 @@ impl LoadedModule {
             .drain(..)
             .collect();
         (handles, objs)
+    }
+}
+
+/// Returns total LDS allocation (bytes) combining static LDS (`fixed`) and launch dynamic
+/// shared memory (`dynamic`), 16-byte aligned before appending dynamic `.extern .shared`.
+pub(crate) const fn effective_group_segment_size(fixed: u32, dynamic: u32) -> u32 {
+    if dynamic > 0 {
+        let aligned_fixed = fixed.saturating_add(15) & !15;
+        aligned_fixed.saturating_add(dynamic)
+    } else {
+        fixed
     }
 }
 

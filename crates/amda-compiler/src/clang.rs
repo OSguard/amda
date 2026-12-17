@@ -289,6 +289,7 @@ pub fn compile_cu_to_hsaco(
             &mcpu_flag,
             "-mcode-object-version=5",
             &opt_flag,
+            "-nogpulib",
             "-c",
         ])
         .arg(&ll_out)

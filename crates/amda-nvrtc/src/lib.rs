@@ -500,13 +500,21 @@ pub extern "C" fn nvrtcGetPTXSize(prog: NvrtcProgram, ptxSizeRet: *mut usize) ->
         let st = map
             .get(&(prog as usize))
             .ok_or(NvrtcResult::NVRTC_ERROR_INVALID_PROGRAM)?;
-        let Some(ptx) = st.ptx.as_ref() else {
-            return Err(NvrtcResult::NVRTC_ERROR_INVALID_INPUT);
-        };
-        unsafe {
-            *ptxSizeRet = ptx.len() + 1;
+        if let Some(ptx) = st.ptx.as_ref() {
+            unsafe {
+                *ptxSizeRet = ptx.len() + 1;
+            }
+            return Ok(());
         }
-        Ok(())
+        if let Some(bin) = st.cubin.as_ref() {
+            // AMDGPU-only Clang compiles directly to HSACO ELF64; expose those bytes via
+            // nvrtcGetPTX{Size,} as well so callers feeding the buffer to cuModuleLoadData work.
+            unsafe {
+                *ptxSizeRet = bin.len() + 1;
+            }
+            return Ok(());
+        }
+        Err(NvrtcResult::NVRTC_ERROR_INVALID_INPUT)
     })
 }
 
@@ -520,12 +528,16 @@ pub extern "C" fn nvrtcGetPTX(prog: NvrtcProgram, ptx: *mut c_char) -> NvrtcResu
         let st = map
             .get(&(prog as usize))
             .ok_or(NvrtcResult::NVRTC_ERROR_INVALID_PROGRAM)?;
-        let Some(src_ptx) = st.ptx.as_ref() else {
+        let payload = if let Some(src_ptx) = st.ptx.as_ref() {
+            src_ptx.as_bytes()
+        } else if let Some(bin) = st.cubin.as_ref() {
+            bin.as_slice()
+        } else {
             return Err(NvrtcResult::NVRTC_ERROR_INVALID_INPUT);
         };
         unsafe {
-            core::ptr::copy_nonoverlapping(src_ptx.as_ptr(), ptx as *mut u8, src_ptx.len());
-            *ptx.add(src_ptx.len()) = 0;
+            core::ptr::copy_nonoverlapping(payload.as_ptr(), ptx as *mut u8, payload.len());
+            *ptx.add(payload.len()) = 0;
         }
         Ok(())
     })
@@ -734,6 +746,15 @@ mod tests {
             let mut cubin_sz = 0usize;
             assert_eq!(nvrtcGetCUBINSize(prog, &mut cubin_sz), NvrtcResult::NVRTC_SUCCESS);
             assert!(cubin_sz > 0);
+            let mut ptx_sz = 0usize;
+            assert_eq!(nvrtcGetPTXSize(prog, &mut ptx_sz), NvrtcResult::NVRTC_SUCCESS);
+            assert!(ptx_sz > 1);
+            let mut ptx_buf = vec![0u8; ptx_sz];
+            assert_eq!(
+                nvrtcGetPTX(prog, ptx_buf.as_mut_ptr() as *mut c_char),
+                NvrtcResult::NVRTC_SUCCESS
+            );
+            assert_eq!(*ptx_buf.last().unwrap(), 0);
             let mut lowered: *const c_char = core::ptr::null();
             assert_eq!(
                 nvrtcGetLoweredName(prog, expr.as_ptr(), &mut lowered),

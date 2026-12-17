@@ -438,7 +438,30 @@ pub enum CublasLtMatmulDescAttributesT {
     CUBLASLT_MATMUL_DESC_FILL_MODE = 6,
     CUBLASLT_MATMUL_DESC_EPILOGUE = 7,
     CUBLASLT_MATMUL_DESC_BIAS_POINTER = 8,
-    CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE = 9,
+    CUBLASLT_MATMUL_DESC_BIAS_BATCH_STRIDE = 10,
+    CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_POINTER = 11,
+    CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_LD = 12,
+    CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_BATCH_STRIDE = 13,
+    CUBLASLT_MATMUL_DESC_ALPHA_VECTOR_BATCH_STRIDE = 14,
+    CUBLASLT_MATMUL_DESC_SM_COUNT_TARGET = 15,
+    CUBLASLT_MATMUL_DESC_A_SCALE_POINTER = 17,
+    CUBLASLT_MATMUL_DESC_B_SCALE_POINTER = 18,
+    CUBLASLT_MATMUL_DESC_C_SCALE_POINTER = 19,
+    CUBLASLT_MATMUL_DESC_D_SCALE_POINTER = 20,
+    CUBLASLT_MATMUL_DESC_AMAX_D_POINTER = 21,
+    CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_DATA_TYPE = 22,
+    CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_POINTER = 23,
+    CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_AMAX_POINTER = 24,
+    CUBLASLT_MATMUL_DESC_FAST_ACCUM = 25,
+    CUBLASLT_MATMUL_DESC_BIAS_DATA_TYPE = 26,
+    CUBLASLT_MATMUL_DESC_A_SCALE_MODE = 31,
+    CUBLASLT_MATMUL_DESC_B_SCALE_MODE = 32,
+    CUBLASLT_MATMUL_DESC_C_SCALE_MODE = 33,
+    CUBLASLT_MATMUL_DESC_D_SCALE_MODE = 34,
+    CUBLASLT_MATMUL_DESC_EPILOGUE_AUX_SCALE_MODE = 35,
+    CUBLASLT_MATMUL_DESC_D_OUT_SCALE_POINTER = 36,
+    CUBLASLT_MATMUL_DESC_D_OUT_SCALE_MODE = 37,
+    CUBLASLT_MATMUL_DESC_EMULATION_DESCRIPTOR = 38,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1761,6 +1784,14 @@ struct CublasState {
 }
 
 impl CublasState {
+    fn resolve_lt_cublas_id(&self, light_handle: CublasLtHandleT) -> Option<usize> {
+        let key = light_handle as usize;
+        self.lt_handles
+            .get(&key)
+            .copied()
+            .or_else(|| self.handles.contains_key(&key).then_some(key))
+    }
+
     fn new() -> Self {
         Self {
             next_id: 0x7001,
@@ -5110,21 +5141,37 @@ pub extern "C" fn cublasLtMatmulDescSetAttribute(
         if matmulDesc.is_null() {
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
-        let is_ptr_attr = matches!(
+        let is_u64_attr = matches!(
             attr,
             LT_DESC_BIAS_POINTER
+                | LT_DESC_BIAS_BATCH_STRIDE
+                | LT_DESC_EPILOGUE_AUX_POINTER
+                | LT_DESC_EPILOGUE_AUX_LD
+                | LT_DESC_EPILOGUE_AUX_BATCH_STRIDE
+                | LT_DESC_ALPHA_VECTOR_BATCH_STRIDE
                 | LT_DESC_A_SCALE_POINTER
                 | LT_DESC_B_SCALE_POINTER
+                | LT_DESC_C_SCALE_POINTER
                 | LT_DESC_D_SCALE_POINTER
                 | LT_DESC_AMAX_D_POINTER
+                | LT_DESC_EPILOGUE_AUX_SCALE_POINTER
+                | LT_DESC_EPILOGUE_AUX_AMAX_POINTER
+                | LT_DESC_D_OUT_SCALE_POINTER
+                | LT_DESC_EMULATION_DESCRIPTOR
         );
-        let ptr_val = if is_ptr_attr {
+        let ptr_val = if is_u64_attr {
             read_attr::<u64>(buf, sizeInBytes)?
         } else {
             0
         };
-        let val = if is_ptr_attr {
+        let val = if is_u64_attr {
             0
+        } else if attr == LT_DESC_FAST_ACCUM {
+            if sizeInBytes < core::mem::size_of::<c_int>() {
+                c_int::from(read_attr::<i8>(buf, sizeInBytes)?)
+            } else {
+                read_attr::<c_int>(buf, sizeInBytes)?
+            }
         } else {
             read_attr::<c_int>(buf, sizeInBytes)?
         };
@@ -5139,7 +5186,7 @@ pub extern "C" fn cublasLtMatmulDescSetAttribute(
                 desc.epilogue = val;
             }
             LT_DESC_BIAS_POINTER => desc.bias_ptr = ptr_val,
-            LT_DESC_BIAS_DATA_TYPE => {
+            LT_DESC_BIAS_DATA_TYPE | LT_DESC_BIAS_DATA_TYPE_LEGACY => {
                 if val != -1 {
                     let _ = c_int_to_dtype(val)?;
                 }
@@ -5153,12 +5200,19 @@ pub extern "C" fn cublasLtMatmulDescSetAttribute(
             LT_DESC_B_SCALE_MODE => desc.b_scale_mode = val,
             LT_DESC_C_SCALE_MODE => desc.c_scale_mode = val,
             LT_DESC_D_SCALE_MODE => desc.d_scale_mode = val,
-            LT_DESC_EPILOGUE_AUX_POINTER
+            LT_DESC_BIAS_BATCH_STRIDE
+            | LT_DESC_EPILOGUE_AUX_POINTER
             | LT_DESC_EPILOGUE_AUX_LD
             | LT_DESC_EPILOGUE_AUX_BATCH_STRIDE
             | LT_DESC_ALPHA_VECTOR_BATCH_STRIDE
+            | LT_DESC_C_SCALE_POINTER
             | LT_DESC_EPILOGUE_AUX_DATA_TYPE
-            | LT_DESC_EPILOGUE_AUX_SCALE_MODE => {}
+            | LT_DESC_EPILOGUE_AUX_SCALE_POINTER
+            | LT_DESC_EPILOGUE_AUX_AMAX_POINTER
+            | LT_DESC_EPILOGUE_AUX_SCALE_MODE
+            | LT_DESC_D_OUT_SCALE_POINTER
+            | LT_DESC_D_OUT_SCALE_MODE
+            | LT_DESC_EMULATION_DESCRIPTOR => {}
             LT_DESC_SM_COUNT_TARGET => desc.sm_count_target = val,
             LT_DESC_FAST_ACCUM => desc.fast_accum = val,
             0 => {
@@ -5211,7 +5265,9 @@ pub extern "C" fn cublasLtMatmulDescGetAttribute(
             5 => write_attr(buf, sizeInBytes, sizeWritten, desc.transc as c_int),
             LT_DESC_EPILOGUE => write_attr(buf, sizeInBytes, sizeWritten, desc.epilogue),
             LT_DESC_BIAS_POINTER => write_attr(buf, sizeInBytes, sizeWritten, desc.bias_ptr),
-            LT_DESC_BIAS_DATA_TYPE => write_attr(buf, sizeInBytes, sizeWritten, desc.bias_type),
+            LT_DESC_BIAS_DATA_TYPE | LT_DESC_BIAS_DATA_TYPE_LEGACY => {
+                write_attr(buf, sizeInBytes, sizeWritten, desc.bias_type)
+            }
             LT_DESC_A_SCALE_POINTER => write_attr(buf, sizeInBytes, sizeWritten, desc.a_scale_ptr),
             LT_DESC_B_SCALE_POINTER => write_attr(buf, sizeInBytes, sizeWritten, desc.b_scale_ptr),
             LT_DESC_D_SCALE_POINTER => write_attr(buf, sizeInBytes, sizeWritten, desc.d_scale_ptr),
@@ -5221,7 +5277,7 @@ pub extern "C" fn cublasLtMatmulDescGetAttribute(
             LT_DESC_C_SCALE_MODE => write_attr(buf, sizeInBytes, sizeWritten, desc.c_scale_mode),
             LT_DESC_D_SCALE_MODE => write_attr(buf, sizeInBytes, sizeWritten, desc.d_scale_mode),
             LT_DESC_SM_COUNT_TARGET => write_attr(buf, sizeInBytes, sizeWritten, desc.sm_count_target),
-            LT_DESC_FAST_ACCUM => write_attr(buf, sizeInBytes, sizeWritten, desc.fast_accum),
+            LT_DESC_FAST_ACCUM => write_attr(buf, sizeInBytes, sizeWritten, desc.fast_accum as i8),
             _ => Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED),
         }
     })
@@ -5484,7 +5540,7 @@ pub extern "C" fn cublasLtMatmulAlgoGetHeuristic(
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let st = state().lock().expect("cublas state lock");
-        if !st.lt_handles.contains_key(&(lightHandle as usize)) {
+        if st.resolve_lt_cublas_id(lightHandle).is_none() {
             return Err(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED);
         }
         if !st.lt_descs.contains_key(&(operationDesc as usize))
@@ -5546,9 +5602,8 @@ pub extern "C" fn cublasLtMatmul(
         }
         let (cublas_id, cached_kernels, cached_sk_ws, desc, la, lb, lc, ld_out) = {
             let st = state().lock().expect("cublas state lock");
-            let cublas_id = *st
-                .lt_handles
-                .get(&(lightHandle as usize))
+            let cublas_id = st
+                .resolve_lt_cublas_id(lightHandle)
                 .ok_or(CublasStatusT::CUBLAS_STATUS_NOT_INITIALIZED)?;
             let entry = st
                 .handles
@@ -6048,23 +6103,31 @@ pub extern "C" fn cublasLtMatmul(
 const LT_EPILOGUE_DEFAULT: c_int = 1;
 const LT_DESC_EPILOGUE: c_int = 7;
 const LT_DESC_BIAS_POINTER: c_int = 8;
-const LT_DESC_BIAS_DATA_TYPE: c_int = 9;
-const LT_DESC_EPILOGUE_AUX_POINTER: c_int = 14;
-const LT_DESC_EPILOGUE_AUX_LD: c_int = 15;
-const LT_DESC_EPILOGUE_AUX_BATCH_STRIDE: c_int = 16;
+const LT_DESC_BIAS_DATA_TYPE_LEGACY: c_int = 9;
+const LT_DESC_BIAS_BATCH_STRIDE: c_int = 10;
+const LT_DESC_EPILOGUE_AUX_POINTER: c_int = 11;
+const LT_DESC_EPILOGUE_AUX_LD: c_int = 12;
+const LT_DESC_EPILOGUE_AUX_BATCH_STRIDE: c_int = 13;
+const LT_DESC_ALPHA_VECTOR_BATCH_STRIDE: c_int = 14;
+const LT_DESC_SM_COUNT_TARGET: c_int = 15;
 const LT_DESC_A_SCALE_POINTER: c_int = 17;
 const LT_DESC_B_SCALE_POINTER: c_int = 18;
-const LT_DESC_ALPHA_VECTOR_BATCH_STRIDE: c_int = 19;
+const LT_DESC_C_SCALE_POINTER: c_int = 19;
 const LT_DESC_D_SCALE_POINTER: c_int = 20;
 const LT_DESC_AMAX_D_POINTER: c_int = 21;
 const LT_DESC_EPILOGUE_AUX_DATA_TYPE: c_int = 22;
-const LT_DESC_SM_COUNT_TARGET: c_int = 23;
-const LT_DESC_FAST_ACCUM: c_int = 24;
+const LT_DESC_EPILOGUE_AUX_SCALE_POINTER: c_int = 23;
+const LT_DESC_EPILOGUE_AUX_AMAX_POINTER: c_int = 24;
+const LT_DESC_FAST_ACCUM: c_int = 25;
+const LT_DESC_BIAS_DATA_TYPE: c_int = 26;
 const LT_DESC_A_SCALE_MODE: c_int = 31;
 const LT_DESC_B_SCALE_MODE: c_int = 32;
 const LT_DESC_C_SCALE_MODE: c_int = 33;
 const LT_DESC_D_SCALE_MODE: c_int = 34;
 const LT_DESC_EPILOGUE_AUX_SCALE_MODE: c_int = 35;
+const LT_DESC_D_OUT_SCALE_POINTER: c_int = 36;
+const LT_DESC_D_OUT_SCALE_MODE: c_int = 37;
+const LT_DESC_EMULATION_DESCRIPTOR: c_int = 38;
 
 /// Maps a `cublasLtEpilogue_t` value onto the generated kernel's `flags` (activation + bias bit).
 fn lt_epilogue_flags(epilogue: c_int) -> Result<u32, CublasStatusT> {
@@ -8565,6 +8628,103 @@ mod tests {
             CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED
         );
         assert_eq!(cublasLtMatmulDescDestroy(desc), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+
+        // Verify official CUDA 12/13 cublasLtMatmulDescAttributes_t IDs & 1-byte int8_t FAST_ACCUM ABI.
+        let mut attr_desc: CublasLtMatmulDescT = core::ptr::null_mut();
+        assert_eq!(
+            cublasLtMatmulDescCreate(
+                &mut attr_desc,
+                CublasComputeTypeT::CUBLAS_COMPUTE_32F,
+                CudaDataTypeT::CUDA_R_32F
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        let fast_accum_i8: i8 = 1;
+        assert_eq!(
+            cublasLtMatmulDescSetAttribute(
+                attr_desc,
+                LT_DESC_FAST_ACCUM,
+                (&fast_accum_i8 as *const i8).cast(),
+                1
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        let mut got_fast_accum: i8 = 0;
+        let mut fast_written: usize = 0;
+        assert_eq!(
+            cublasLtMatmulDescGetAttribute(
+                attr_desc,
+                LT_DESC_FAST_ACCUM,
+                (&mut got_fast_accum as *mut i8).cast(),
+                1,
+                &mut fast_written
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!((got_fast_accum, fast_written), (1, 1));
+        set_i32(attr_desc, LT_DESC_BIAS_DATA_TYPE, CudaDataTypeT::CUDA_R_16BF as c_int);
+        set_i32(attr_desc, LT_DESC_SM_COUNT_TARGET, 128);
+        set_ptr(attr_desc, LT_DESC_A_SCALE_POINTER, 0x1000 as *mut c_void);
+        set_ptr(attr_desc, LT_DESC_B_SCALE_POINTER, 0x2000 as *mut c_void);
+        set_i32(attr_desc, LT_DESC_A_SCALE_MODE, 0);
+        set_i32(attr_desc, LT_DESC_B_SCALE_MODE, 0);
+        let mut got_bias_ty: c_int = 0;
+        assert_eq!(
+            cublasLtMatmulDescGetAttribute(
+                attr_desc,
+                LT_DESC_BIAS_DATA_TYPE,
+                (&mut got_bias_ty as *mut c_int).cast(),
+                4,
+                core::ptr::null_mut()
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(got_bias_ty, CudaDataTypeT::CUDA_R_16BF as c_int);
+        let mut handle_alias: CublasHandleT = core::ptr::null_mut();
+        assert_eq!(cublasCreate_v2(&mut handle_alias), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        let mut hres = CublasLtMatmulHeuristicResultT {
+            algo: CublasLtMatmulAlgoT::default(),
+            workspaceSize: 0,
+            state: CublasStatusT::CUBLAS_STATUS_SUCCESS,
+            wavesCount: 0.0,
+            reserved: [0; 4],
+        };
+        let mut nres: c_int = 0;
+        let (mut p_la, mut p_lb, mut p_lc, mut p_ld, mut p_pref) = (
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+            core::ptr::null_mut(),
+        );
+        assert_eq!(cublasLtMatrixLayoutCreate(&mut p_la, CudaDataTypeT::CUDA_R_32F, 4, 4, 4), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(cublasLtMatrixLayoutCreate(&mut p_lb, CudaDataTypeT::CUDA_R_32F, 4, 4, 4), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(cublasLtMatrixLayoutCreate(&mut p_lc, CudaDataTypeT::CUDA_R_32F, 4, 4, 4), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(cublasLtMatrixLayoutCreate(&mut p_ld, CudaDataTypeT::CUDA_R_32F, 4, 4, 4), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(cublasLtMatmulPreferenceCreate(&mut p_pref), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(
+            cublasLtMatmulAlgoGetHeuristic(
+                handle_alias as CublasLtHandleT,
+                attr_desc,
+                p_la,
+                p_lb,
+                p_lc,
+                p_ld,
+                p_pref,
+                1,
+                &mut hres,
+                &mut nres
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(nres, 1);
+        assert_eq!(cublasLtMatmulPreferenceDestroy(p_pref), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        for l in [p_la, p_lb, p_lc, p_ld] {
+            assert_eq!(cublasLtMatrixLayoutDestroy(l), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        }
+        assert_eq!(cublasDestroy_v2(handle_alias), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+        assert_eq!(cublasLtMatmulDescDestroy(attr_desc), CublasStatusT::CUBLAS_STATUS_SUCCESS);
+
         assert_eq!(cublasLtDestroy(lt), CublasStatusT::CUBLAS_STATUS_SUCCESS);
     }
 

@@ -2000,7 +2000,7 @@ pub mod linux {
                 .ok()
                 .and_then(|v| v.trim().parse::<u64>().ok())
                 .filter(|&v| v > 0)
-                .unwrap_or(5000);
+                .unwrap_or(30000);
 
             let sdma_queues: Vec<Mutex<KfdSdmaInitState>> = (0..dev_rt.len())
                 .map(|_| Mutex::new(KfdSdmaInitState::Uninitialized))

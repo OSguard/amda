@@ -121,6 +121,20 @@ pub extern "C" fn cuptiGetVersion(version: *mut u32) -> c_int {
 }
 
 #[no_mangle]
+pub extern "C" fn cuptiGetCallbackName(
+    _domain: u32,
+    _cbid: u32,
+    name: *mut *const c_char,
+) -> c_int {
+    if !name.is_null() {
+        unsafe {
+            *name = c"CUPTI_CB_UNKNOWN".as_ptr();
+        }
+    }
+    0
+}
+
+#[no_mangle]
 pub extern "C" fn nvtxRangePushA(_msg: *const c_char) -> c_int {
     0
 }
@@ -452,6 +466,7 @@ compat_status_stubs!(
     16;
     cuptiActivityDisable,
     cuptiActivityEnable,
+    cuptiActivityEnableCudaEventDeviceTimestamps,
     cuptiActivityEnableDriverApi,
     cuptiActivityEnableRuntimeApi,
     cuptiActivityFlushAll,

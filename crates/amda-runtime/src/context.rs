@@ -847,6 +847,13 @@ impl Context {
         &self.vmm
     }
 
+    /// Returns `(base, size)` for a live device allocation or VMM reservation containing `addr`.
+    pub fn address_range(&self, addr: u64) -> Option<(u64, usize)> {
+        self.vmm
+            .reservation_bounds(addr)
+            .or_else(|| self.memory.allocation_bounds(addr))
+    }
+
     /// Reserves `size` bytes of contiguous device-backed VMM virtual address space aligned to
     /// `align.max(65536)` so kernels and copies can directly read/write mapped subranges.
     pub fn vmm_address_reserve(&self, size: usize, align: usize) -> Result<u64, RuntimeError> {

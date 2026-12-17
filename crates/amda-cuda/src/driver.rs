@@ -3031,6 +3031,120 @@ pub extern "C" fn cuMemGetAllocationPropertiesFromHandle(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn cuMemGetAddressRange_v2(
+    pbase: *mut CUdeviceptr,
+    psize: *mut usize,
+    dptr: CUdeviceptr,
+) -> CUresult {
+    ffi_try(|| {
+        if dptr == 0 || (pbase.is_null() && psize.is_null()) {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let found = {
+            let g = global().lock().expect("global lock");
+            g.contexts
+                .values()
+                .find_map(|ctx| ctx.address_range(dptr))
+        };
+        let Some((base, size)) = found else {
+            return Err(CUresult::CUDA_ERROR_NOT_FOUND);
+        };
+        unsafe {
+            if !pbase.is_null() {
+                *pbase = base;
+            }
+            if !psize.is_null() {
+                *psize = size;
+            }
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuMemGetAddressRange(
+    pbase: *mut CUdeviceptr,
+    psize: *mut usize,
+    dptr: CUdeviceptr,
+) -> CUresult {
+    cuMemGetAddressRange_v2(pbase, psize, dptr)
+}
+
+#[no_mangle]
+pub extern "C" fn cuKernelGetAttribute(
+    pi: *mut c_int,
+    attrib: c_int,
+    kernel: CUkernel,
+    _dev: CUdevice,
+) -> CUresult {
+    cuFuncGetAttribute(pi, attrib, kernel)
+}
+
+#[no_mangle]
+pub extern "C" fn cuStreamGetCtx(hStream: CUstream, pctx: *mut CUcontext) -> CUresult {
+    ffi_try(|| {
+        if pctx.is_null() {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let ctx_ptr = if is_default_stream(hStream) {
+            let (cid, _) = current_context()?;
+            cid as CUcontext
+        } else {
+            let g = global().lock().expect("global lock");
+            let st = g
+                .streams
+                .get(&(hStream as usize))
+                .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+            st.ctx_id as CUcontext
+        };
+        unsafe {
+            *pctx = ctx_ptr;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuStreamGetCtx_v2(hStream: CUstream, pctx: *mut CUcontext) -> CUresult {
+    cuStreamGetCtx(hStream, pctx)
+}
+
+#[no_mangle]
+pub extern "C" fn cuStreamWriteValue32_v2(
+    stream: CUstream,
+    addr: CUdeviceptr,
+    value: u32,
+    _flags: c_uint,
+) -> CUresult {
+    ffi_try(|| {
+        if addr == 0 {
+            return Err(CUresult::CUDA_ERROR_INVALID_VALUE);
+        }
+        let rc = cuStreamSynchronize(stream);
+        if rc != CUresult::CUDA_SUCCESS {
+            return Err(rc);
+        }
+        let bytes = value.to_le_bytes();
+        let rc = cuMemcpyHtoD_v2(addr, bytes.as_ptr().cast(), bytes.len());
+        if rc == CUresult::CUDA_SUCCESS {
+            Ok(())
+        } else {
+            Err(rc)
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cuStreamWriteValue32(
+    stream: CUstream,
+    addr: CUdeviceptr,
+    value: u32,
+    flags: c_uint,
+) -> CUresult {
+    cuStreamWriteValue32_v2(stream, addr, value, flags)
+}
+
 fn pointer_get_attribute_impl(
     data: *mut c_void,
     attribute: c_int,
@@ -4918,6 +5032,9 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
             cuMemGetAllocationPropertiesFromHandle as *const c_void
         }
         "cuMemGetAllocationGranularity" => cuMemGetAllocationGranularity as *const c_void,
+        "cuMemGetAddressRange" | "cuMemGetAddressRange_v2" => {
+            cuMemGetAddressRange_v2 as *const c_void
+        }
         "cuIpcGetMemHandle" => cuIpcGetMemHandle as *const c_void,
         "cuIpcOpenMemHandle" => cuIpcOpenMemHandle as *const c_void,
         "cuIpcCloseMemHandle" => cuIpcCloseMemHandle as *const c_void,
@@ -4940,6 +5057,7 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuLibraryUnload" => cuLibraryUnload as *const c_void,
         "cuLibraryGetKernel" => cuLibraryGetKernel as *const c_void,
         "cuKernelGetFunction" => cuKernelGetFunction as *const c_void,
+        "cuKernelGetAttribute" => cuKernelGetAttribute as *const c_void,
         "cuLibraryGetModule" => cuLibraryGetModule as *const c_void,
         "cuFuncGetAttribute" => cuFuncGetAttribute as *const c_void,
         "cuFuncSetAttribute" => cuFuncSetAttribute as *const c_void,
@@ -4964,6 +5082,10 @@ fn resolve_driver_symbol(symbol: &str) -> Option<*mut c_void> {
         "cuStreamQuery" => cuStreamQuery as *const c_void,
         "cuStreamSynchronize" => cuStreamSynchronize as *const c_void,
         "cuStreamWaitEvent" => cuStreamWaitEvent as *const c_void,
+        "cuStreamGetCtx" | "cuStreamGetCtx_v2" => cuStreamGetCtx_v2 as *const c_void,
+        "cuStreamWriteValue32" | "cuStreamWriteValue32_v2" => {
+            cuStreamWriteValue32_v2 as *const c_void
+        }
         "cuStreamBeginCapture" => cuStreamBeginCapture as *const c_void,
         "cuStreamBeginCapture_v2" => cuStreamBeginCapture_v2 as *const c_void,
         "cuStreamEndCapture" => cuStreamEndCapture as *const c_void,

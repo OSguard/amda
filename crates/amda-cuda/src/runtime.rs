@@ -3389,7 +3389,7 @@ pub extern "C" fn cudaGetDriverEntryPoint(
         if let Err(e) = ensure_runtime_ctx() {
             return e;
         }
-        map_cu_result(cuGetProcAddress_v2(
+        entry_point_result(cuGetProcAddress_v2(
             symbol,
             funcPtr,
             12080,
@@ -3397,6 +3397,15 @@ pub extern "C" fn cudaGetDriverEntryPoint(
             driverStatus,
         ))
     })
+}
+
+/// CUDA runtime semantics: an unknown driver symbol is reported via `driverStatus`
+/// (`cudaDriverEntryPointSymbolNotFound`) with `cudaSuccess`, never as a sticky error.
+fn entry_point_result(res: CUresult) -> CudaErrorT {
+    match res {
+        CUresult::CUDA_ERROR_NOT_FOUND => CudaErrorT::CudaSuccess,
+        other => map_cu_result(other),
+    }
 }
 
 #[no_mangle]
@@ -3411,7 +3420,7 @@ pub extern "C" fn cudaGetDriverEntryPointByVersion(
         if let Err(e) = ensure_runtime_ctx() {
             return e;
         }
-        map_cu_result(cuGetProcAddress_v2(
+        entry_point_result(cuGetProcAddress_v2(
             symbol,
             funcPtr,
             cudaVersion as c_int,
@@ -4284,6 +4293,7 @@ mod tests {
 
     #[test]
     fn cuda_get_device_properties_v13_does_not_overflow_canary() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         #[repr(C)]
         struct GuardedProp13 {
             prop: CudaDeviceProp13,
@@ -4326,6 +4336,7 @@ mod tests {
 
     #[test]
     fn m10a_vmm_mempool_graph_ipc_and_cuda13_entry_points() {
+        let _guard = crate::CUDA_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         use crate::types::{
             CUmemAllocationGranularity_flags, CUmemAllocationHandleType, CUmemAllocationProp,
             CUmemAllocationPropAllocFlags, CUmemAllocationType, CUmemLocation, CUmemLocationType,

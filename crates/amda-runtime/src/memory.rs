@@ -1003,14 +1003,21 @@ impl VmmRegistry {
 
     /// Checks whether `addr` falls within any reserved VA range in this registry.
     pub fn contains_va(&self, addr: u64) -> bool {
+        self.reservation_bounds(addr).is_some()
+    }
+
+    /// Returns `(va_base, size)` of the reserved VMM range containing `addr`, if any.
+    pub fn reservation_bounds(&self, addr: u64) -> Option<(u64, usize)> {
         if addr == 0 {
-            return false;
+            return None;
         }
         let st = self.state.lock().expect("vmm registry lock");
-        if let Some((&base, res)) = st.reservations.range(..=addr).next_back() {
-            return addr < base.saturating_add(res.size as u64);
+        let (&base, res) = st.reservations.range(..=addr).next_back()?;
+        if addr < base.saturating_add(res.size as u64) {
+            Some((base, res.size))
+        } else {
+            None
         }
-        false
     }
 
     /// Checks whether `handle` is a live (unreleased) physical allocation in this registry.

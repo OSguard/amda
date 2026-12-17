@@ -53,6 +53,14 @@ pub struct NvmlMemoryV2T {
     pub used: c_ulonglong,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(C)]
+pub struct NvmlConfComputeSystemStateT {
+    pub environment: c_uint,
+    pub ccFeature: c_uint,
+    pub devToolsMode: c_uint,
+}
+
 const NVML_P2P_STATUS_OK: c_int = 0;
 const NVML_P2P_STATUS_NOSUPPORT: c_int = 2;
 const NVML_DEVICE_ARCH_AMPERE: c_uint = 7;
@@ -412,6 +420,7 @@ struct DrmTelemetry {
     gpu_busy: Option<c_uint>,
     mem_busy: Option<c_uint>,
     temp_c: Option<c_uint>,
+    power_mw: Option<c_uint>,
 }
 
 fn probe_drm_telemetry_in(sysfs_root: &Path, dev_idx: usize) -> DrmTelemetry {
@@ -437,15 +446,30 @@ fn probe_drm_telemetry_in(sysfs_root: &Path, dev_idx: usize) -> DrmTelemetry {
         .and_then(|s| s.trim().parse::<c_uint>().ok())
         .map(|v| v.min(100));
     let mut temp_c = None;
+    let mut power_mw = None;
     if let Ok(hwmons) = fs::read_dir(base.join("hwmon")) {
         let mut hw_paths: Vec<PathBuf> = hwmons.filter_map(Result::ok).map(|h| h.path()).collect();
         hw_paths.sort();
         for hw in hw_paths {
-            if let Ok(raw) = fs::read_to_string(hw.join("temp1_input")) {
-                if let Ok(millic) = raw.trim().parse::<i32>() {
-                    temp_c = Some((millic.max(0) as c_uint) / 1000);
-                    break;
+            if temp_c.is_none() {
+                if let Ok(raw) = fs::read_to_string(hw.join("temp1_input")) {
+                    if let Ok(millic) = raw.trim().parse::<i32>() {
+                        temp_c = Some((millic.max(0) as c_uint) / 1000);
+                    }
                 }
+            }
+            if power_mw.is_none() {
+                for pfile in ["power1_average", "power1_input"] {
+                    if let Ok(raw) = fs::read_to_string(hw.join(pfile)) {
+                        if let Ok(microw) = raw.trim().parse::<u64>() {
+                            power_mw = Some((microw / 1000) as c_uint);
+                            break;
+                        }
+                    }
+                }
+            }
+            if temp_c.is_some() && power_mw.is_some() {
+                break;
             }
         }
     }
@@ -454,6 +478,7 @@ fn probe_drm_telemetry_in(sysfs_root: &Path, dev_idx: usize) -> DrmTelemetry {
         gpu_busy,
         mem_busy,
         temp_c,
+        power_mw,
     }
 }
 
@@ -691,6 +716,28 @@ pub extern "C" fn nvmlDeviceGetTemperature(
         };
         unsafe {
             *temp = reading;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetPowerUsage(
+    device: NvmlDeviceT,
+    power: *mut c_uint,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if power.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let (idx, info) = get_runtime_and_device(device)?;
+        let reading_mw = if info.backend_name == "mock-virtual-gpu" {
+            125_000
+        } else {
+            probe_linux_drm_telemetry(idx).power_mw.unwrap_or(150_000)
+        };
+        unsafe {
+            *power = reading_mw;
         }
         Ok(())
     })
@@ -939,6 +986,127 @@ pub extern "C" fn nvmlDeviceGetHandleByPciBusId(
 }
 
 #[no_mangle]
+pub extern "C" fn nvmlDeviceGetHandleByUUID(
+    uuid: *const c_char,
+    device: *mut NvmlDeviceT,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if uuid.is_null() || device.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        let target = unsafe { CStr::from_ptr(uuid) }
+            .to_str()
+            .map_err(|_| NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT)?
+            .trim();
+        let count = {
+            let st = state().lock().expect("nvml state lock");
+            if st.init_count == 0 {
+                return Err(NvmlReturnT::NVML_ERROR_UNINITIALIZED);
+            }
+            st.devices
+                .as_ref()
+                .ok_or(NvmlReturnT::NVML_ERROR_UNINITIALIZED)?
+                .len()
+        };
+        for idx in 0..count {
+            let handle = (idx + 1) as NvmlDeviceT;
+            let mut buf = [0 as c_char; 96];
+            if nvmlDeviceGetUUID(handle, buf.as_mut_ptr(), buf.len() as c_uint)
+                == NvmlReturnT::NVML_SUCCESS
+            {
+                let cur = unsafe { CStr::from_ptr(buf.as_ptr()) }
+                    .to_str()
+                    .unwrap_or_default();
+                if cur.eq_ignore_ascii_case(target) {
+                    unsafe {
+                        *device = handle;
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        Err(NvmlReturnT::NVML_ERROR_NOT_FOUND)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlSystemGetConfComputeState(
+    state: *mut NvmlConfComputeSystemStateT,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        if state.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        unsafe {
+            *state = NvmlConfComputeSystemStateT::default();
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetComputeRunningProcesses(
+    device: NvmlDeviceT,
+    infoCount: *mut c_uint,
+    _infos: *mut c_void,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        let _ = get_runtime_and_device(device)?;
+        if infoCount.is_null() {
+            return Err(NvmlReturnT::NVML_ERROR_INVALID_ARGUMENT);
+        }
+        unsafe {
+            *infoCount = 0;
+        }
+        Ok(())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetComputeRunningProcesses_v3(
+    device: NvmlDeviceT,
+    infoCount: *mut c_uint,
+    infos: *mut c_void,
+) -> NvmlReturnT {
+    nvmlDeviceGetComputeRunningProcesses(device, infoCount, infos)
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetNvLinkRemoteDeviceType(
+    device: NvmlDeviceT,
+    _link: c_uint,
+    _pNvLinkDeviceType: *mut c_uint,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        let _ = get_runtime_and_device(device)?;
+        Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetNvLinkRemotePciInfo_v2(
+    device: NvmlDeviceT,
+    _link: c_uint,
+    _pci: *mut NvmlPciInfoT,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        let _ = get_runtime_and_device(device)?;
+        Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn nvmlDeviceGetGpuFabricInfoV(
+    device: NvmlDeviceT,
+    _gpuFabricInfo: *mut c_void,
+) -> NvmlReturnT {
+    nvml_try(|| {
+        let _ = get_runtime_and_device(device)?;
+        Err(NvmlReturnT::NVML_ERROR_NOT_SUPPORTED)
+    })
+}
+
+#[no_mangle]
 pub extern "C" fn nvmlSystemGetDriverVersion(
     version: *mut c_char,
     length: c_uint,
@@ -995,6 +1163,57 @@ mod tests {
     use core::ffi::CStr;
 
     static NVML_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn nvml_power_uuid_lookup_and_conf_compute_state() {
+        let _guard = NVML_TEST_LOCK.lock().expect("nvml lock");
+        assert_eq!(nvmlInit_v2(), NvmlReturnT::NVML_SUCCESS);
+        let mut dev: NvmlDeviceT = core::ptr::null_mut();
+        assert_eq!(
+            nvmlDeviceGetHandleByIndex_v2(0, &mut dev),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        let mut pwr: c_uint = 0;
+        assert_eq!(nvmlDeviceGetPowerUsage(dev, &mut pwr), NvmlReturnT::NVML_SUCCESS);
+        assert!(pwr > 0);
+        let mut uuid_buf = [0 as c_char; 96];
+        assert_eq!(
+            nvmlDeviceGetUUID(dev, uuid_buf.as_mut_ptr(), 96),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        let mut dev_by_uuid: NvmlDeviceT = core::ptr::null_mut();
+        assert_eq!(
+            nvmlDeviceGetHandleByUUID(uuid_buf.as_ptr(), &mut dev_by_uuid),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(dev_by_uuid, dev);
+        let mut cc = NvmlConfComputeSystemStateT {
+            environment: 1,
+            ccFeature: 1,
+            devToolsMode: 1,
+        };
+        assert_eq!(nvmlSystemGetConfComputeState(&mut cc), NvmlReturnT::NVML_SUCCESS);
+        assert_eq!(cc, NvmlConfComputeSystemStateT::default());
+        let mut proc_cnt: c_uint = 99;
+        assert_eq!(
+            nvmlDeviceGetComputeRunningProcesses(dev, &mut proc_cnt, core::ptr::null_mut()),
+            NvmlReturnT::NVML_SUCCESS
+        );
+        assert_eq!(proc_cnt, 0);
+        assert_eq!(
+            nvmlDeviceGetNvLinkRemoteDeviceType(dev, 0, core::ptr::null_mut()),
+            NvmlReturnT::NVML_ERROR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            nvmlDeviceGetNvLinkRemotePciInfo_v2(dev, 0, core::ptr::null_mut()),
+            NvmlReturnT::NVML_ERROR_NOT_SUPPORTED
+        );
+        assert_eq!(
+            nvmlDeviceGetGpuFabricInfoV(dev, core::ptr::null_mut()),
+            NvmlReturnT::NVML_ERROR_NOT_SUPPORTED
+        );
+        assert_eq!(nvmlShutdown(), NvmlReturnT::NVML_SUCCESS);
+    }
 
     #[test]
     fn nvml_lifecycle_and_device_queries() {
@@ -1283,6 +1502,7 @@ MODALIAS=pci:v00001002d000074A1
                 gpu_busy: Some(73),
                 mem_busy: Some(41),
                 temp_c: Some(58),
+                power_mw: None,
             }
         );
         assert_eq!(
@@ -1292,6 +1512,7 @@ MODALIAS=pci:v00001002d000074A1
                 gpu_busy: None,
                 mem_busy: None,
                 temp_c: Some(0),
+                power_mw: None,
             }
         );
         let pci0 = probe_pci_info_in(Some(&tmp_root), 0, IsaTarget::Gfx942);

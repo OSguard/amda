@@ -4,6 +4,7 @@ pub mod context;
 pub mod diff;
 pub mod error;
 pub mod graph;
+pub mod ipc;
 pub(crate) mod launch;
 pub mod memory;
 pub mod module;
@@ -17,6 +18,10 @@ pub use diff::{
 };
 pub use error::RuntimeError;
 pub use graph::{ExecutableGraph, ExecutionGraph, GraphNode, GraphNodeKind};
+pub use ipc::{
+    close_ipc_mem_handle, export_ipc_mem_handle, open_ipc_mem_handle, AmdaIpcEventWireHandle,
+    AmdaIpcMemWireHandle, IPC_HANDLE_BYTES,
+};
 pub use memory::{
     align_up_alias, plan_activation_aliasing, ActivationAliasPlan, AliasStats,
     AliasedBufferPlacement, LivenessInterval, MemoryPool, MemoryStats, TransientAlloc,

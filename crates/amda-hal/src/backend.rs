@@ -20,6 +20,15 @@ pub struct CodeObjectId(pub u64);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct KernelHandle(pub u64);
 
+/// Exported DMA-BUF descriptor + buffer metadata for cross-process GPU memory sharing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ExportedDmabuf {
+    pub dmabuf_fd: i32,
+    pub base_va: u64,
+    pub bo_size: usize,
+    pub offset: usize,
+}
+
 /// Trait implemented by physical (`/dev/kfd`) and virtual (`MockBackend`) GPU backends.
 pub trait DeviceBackend: Send + Sync {
     /// Returns all discovered GPU devices managed by this backend.
@@ -213,5 +222,30 @@ pub trait DeviceBackend: Send + Sync {
     /// Returns `(from_dev, to_dev, link_kind, max_bandwidth_gbps)` interconnect edges discovered by the backend.
     fn peer_interconnect_summary(&self) -> Vec<(usize, usize, &'static str, u32)> {
         Vec::new()
+    }
+
+    /// Exports a shareable DMA-BUF file descriptor backing `ptr` on `device`.
+    fn export_dmabuf(&self, _device: usize, _ptr: u64) -> Result<ExportedDmabuf, HalError> {
+        Err(HalError::UnsupportedOnOs(
+            "DMA-BUF export is not supported by this backend",
+        ))
+    }
+
+    /// Imports an exported DMA-BUF file descriptor into `device`'s GPUVM, returning the mapped base VA.
+    fn import_dmabuf(
+        &self,
+        _device: usize,
+        _dmabuf_fd: i32,
+        _bo_size: usize,
+        _align: usize,
+    ) -> Result<u64, HalError> {
+        Err(HalError::UnsupportedOnOs(
+            "DMA-BUF import is not supported by this backend",
+        ))
+    }
+
+    /// Releases an imported DMA-BUF GPUVM mapping previously created by [`DeviceBackend::import_dmabuf`].
+    fn close_imported_dmabuf(&self, device: usize, base_va: u64) -> Result<(), HalError> {
+        self.free_vram(device, base_va)
     }
 }

@@ -867,13 +867,30 @@ impl Context {
                 "VMM reservation alignment must be a power of two".to_owned(),
             ));
         }
+        let actual_align = align.max(VMM_GRANULARITY);
+        // VA-only reservations may exceed VRAM (PyTorch expandable segments reserve ~1x VRAM
+        // rounded up), but cap at 2x VRAM so absurd requests still fail with OOM like CUDA.
+        if self.backend.is_hardware_backend()
+            && (size as u64) <= self.device_info.vram_bytes.saturating_mul(2)
+        {
+            match self.backend.reserve_va(self.device_index, size, actual_align) {
+                Ok(va) => {
+                    if let Err(e) = self.vmm.register_lazy_reservation(va, size) {
+                        let _ = self.backend.release_va(self.device_index, va, size);
+                        return Err(e);
+                    }
+                    return Ok(va);
+                }
+                Err(HalError::UnsupportedOnOs(_)) => {}
+                Err(e) => return Err(RuntimeError::Hal(e)),
+            }
+        }
         if (size as u64) > self.device_info.vram_bytes {
             return Err(RuntimeError::Hal(HalError::OutOfMemory(format!(
                 "VMM reservation of {size} bytes exceeds device VRAM ({} bytes)",
                 self.device_info.vram_bytes
             ))));
         }
-        let actual_align = align.max(VMM_GRANULARITY);
         let va = self
             .memory
             .alloc(&*self.backend, self.device_index, size, actual_align)?;
@@ -888,7 +905,11 @@ impl Context {
     pub fn vmm_address_free(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         let res = self.vmm.free_reservation(va, Some(size))?;
-        if res.pool_backed {
+        if res.hw_lazy {
+            self.backend
+                .release_va(self.device_index, va, res.size)
+                .map_err(RuntimeError::Hal)?;
+        } else if res.pool_backed {
             self.memory.free(&*self.backend, self.device_index, va)?;
         }
         Ok(())
@@ -921,6 +942,13 @@ impl Context {
     ) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         self.vmm.map(va, size, offset, handle)?;
+        if self.vmm.is_lazy_va(va) {
+            if let Err(e) = self.backend.alloc_vram_at(self.device_index, va, size) {
+                let _ = self.vmm.unmap(va, size);
+                return Err(RuntimeError::Hal(e));
+            }
+            self.vmm.record_lazy_bo(va, size);
+        }
         if let Some(shadow_bytes) = self.vmm.read_shadow_slice(handle, offset, size) {
             self.backend
                 .copy_htod(self.device_index, va, &shadow_bytes)?;
@@ -938,6 +966,39 @@ impl Context {
             self.backend
                 .copy_dtoh(self.device_index, &mut snapshot, seg_va)?;
             self.vmm.write_shadow_slice(handle, seg_offset, &snapshot);
+        }
+        if self.vmm.is_lazy_va(va) {
+            self.release_lazy_backing(va, size)?;
+        }
+        Ok(())
+    }
+
+    /// Frees fixed-VA VRAM backing `[va, va + size)`, re-backing (and restoring) any surviving
+    /// portion of a buffer that only partially overlaps the unmapped range.
+    fn release_lazy_backing(&self, va: u64, size: usize) -> Result<(), RuntimeError> {
+        let end = va.saturating_add(size as u64);
+        for (bo_va, bo_size) in self.vmm.take_lazy_bos_overlapping(va, end) {
+            let bo_end = bo_va.saturating_add(bo_size as u64);
+            let keep: Vec<(u64, u64)> = [(bo_va, va.max(bo_va)), (end.min(bo_end), bo_end)]
+                .into_iter()
+                .filter(|(s, e)| e > s)
+                .collect();
+            let mut saved = Vec::with_capacity(keep.len());
+            for &(s, e) in &keep {
+                let mut buf = vec![0u8; (e - s) as usize];
+                self.backend.copy_dtoh(self.device_index, &mut buf, s)?;
+                saved.push((s, buf));
+            }
+            self.backend
+                .free_vram(self.device_index, bo_va)
+                .map_err(RuntimeError::Hal)?;
+            for (s, buf) in saved {
+                self.backend
+                    .alloc_vram_at(self.device_index, s, buf.len())
+                    .map_err(RuntimeError::Hal)?;
+                self.backend.copy_htod(self.device_index, s, &buf)?;
+                self.vmm.record_lazy_bo(s, buf.len());
+            }
         }
         Ok(())
     }

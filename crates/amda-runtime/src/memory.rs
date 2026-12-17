@@ -430,6 +430,9 @@ pub struct VmmReservation {
     pub mapped_backing: Option<u64>,
     /// True when backed by a live `MemoryPool` allocation managed by `Context`.
     pub pool_backed: bool,
+    /// True when this is a hardware VA-only reservation (`DeviceBackend::reserve_va`): physical
+    /// VRAM is allocated per `cuMemMap` and freed per `cuMemUnmap`.
+    pub hw_lazy: bool,
 }
 
 struct VmmState {
@@ -438,6 +441,8 @@ struct VmmState {
     reservations: BTreeMap<u64, VmmReservation>,
     physical_handles: HashMap<u64, VmmPhysicalHandle>,
     mappings: BTreeMap<u64, VmmMapping>,
+    /// Live fixed-VA VRAM buffers backing mapped sub-ranges of `hw_lazy` reservations.
+    lazy_bos: BTreeMap<u64, usize>,
 }
 
 /// Virtual Memory Management address reservation, physical handle, and mapping registry.
@@ -460,6 +465,7 @@ impl VmmRegistry {
                 reservations: BTreeMap::new(),
                 physical_handles: HashMap::new(),
                 mappings: BTreeMap::new(),
+                lazy_bos: BTreeMap::new(),
             }),
         }
     }
@@ -490,9 +496,63 @@ impl VmmRegistry {
                 size,
                 mapped_backing: None,
                 pool_backed: false,
+                hw_lazy: false,
             },
         );
         Ok(va)
+    }
+
+    /// Registers a hardware VA-only reservation obtained from `DeviceBackend::reserve_va`.
+    pub fn register_lazy_reservation(&self, va_base: u64, size: usize) -> Result<(), RuntimeError> {
+        if va_base == 0 || size == 0 || !size.is_multiple_of(VMM_GRANULARITY) {
+            return Err(RuntimeError::InvalidArgument(
+                "VMM reservation size must be a non-zero multiple of 64 KiB".to_owned(),
+            ));
+        }
+        let mut st = self.state.lock().expect("vmm registry lock");
+        st.reservations.insert(
+            va_base,
+            VmmReservation {
+                va_base,
+                size,
+                mapped_backing: None,
+                pool_backed: false,
+                hw_lazy: true,
+            },
+        );
+        Ok(())
+    }
+
+    /// Returns `true` when `va` lies inside a hardware VA-only (`hw_lazy`) reservation.
+    pub fn is_lazy_va(&self, va: u64) -> bool {
+        let st = self.state.lock().expect("vmm registry lock");
+        st.reservations
+            .range(..=va)
+            .next_back()
+            .is_some_and(|(&b, r)| r.hw_lazy && va < b.saturating_add(r.size as u64))
+    }
+
+    /// Records a fixed-VA VRAM buffer backing `[va, va + size)`.
+    pub(crate) fn record_lazy_bo(&self, va: u64, size: usize) {
+        self.state
+            .lock()
+            .expect("vmm registry lock")
+            .lazy_bos
+            .insert(va, size);
+    }
+
+    /// Removes and returns every fixed-VA buffer overlapping `[va, end)`.
+    pub(crate) fn take_lazy_bos_overlapping(&self, va: u64, end: u64) -> Vec<(u64, usize)> {
+        let mut st = self.state.lock().expect("vmm registry lock");
+        let keys: Vec<u64> = st
+            .lazy_bos
+            .range(..end)
+            .filter(|(&b, &s)| b.saturating_add(s as u64) > va)
+            .map(|(&b, _)| b)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| st.lazy_bos.remove(&k).map(|s| (k, s)))
+            .collect()
     }
 
     /// Registers a device-backed virtual address range allocated via [`MemoryPool`].
@@ -527,6 +587,7 @@ impl VmmRegistry {
                 size,
                 mapped_backing: None,
                 pool_backed: true,
+                hw_lazy: false,
             },
         );
         Ok(())

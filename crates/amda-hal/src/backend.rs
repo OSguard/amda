@@ -52,6 +52,25 @@ pub trait DeviceBackend: Send + Sync {
     /// Frees a previously allocated VRAM buffer.
     fn free_vram(&self, device: usize, ptr: u64) -> Result<(), HalError>;
 
+    /// Reserves `size` bytes of GPU virtual address space **without** physical backing
+    /// (CUDA `cuMemAddressReserve` semantics). Backends that cannot reserve VA-only ranges
+    /// return `UnsupportedOnOs`, and callers fall back to eagerly backed reservations.
+    fn reserve_va(&self, _device: usize, _size: usize, _align: usize) -> Result<u64, HalError> {
+        Err(HalError::UnsupportedOnOs("VA-only reservation"))
+    }
+
+    /// Releases a VA range obtained from [`Self::reserve_va`]. All sub-ranges backed via
+    /// [`Self::alloc_vram_at`] must have been freed first.
+    fn release_va(&self, _device: usize, _va: u64, _size: usize) -> Result<(), HalError> {
+        Err(HalError::UnsupportedOnOs("VA-only reservation"))
+    }
+
+    /// Backs `[va, va + size)` inside a [`Self::reserve_va`] range with fresh device VRAM
+    /// (CUDA `cuMemMap`). Freed with [`Self::free_vram`] on `va`, which restores the hole.
+    fn alloc_vram_at(&self, _device: usize, _va: u64, _size: usize) -> Result<(), HalError> {
+        Err(HalError::UnsupportedOnOs("fixed-VA VRAM allocation"))
+    }
+
     /// Ensures `[ptr .. ptr + len)` is mapped in all active peer GPUs' page tables.
     fn ensure_peer_mapped(&self, device: usize, _ptr: u64, _len: usize) -> Result<bool, HalError> {
         let _ = device;

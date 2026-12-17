@@ -500,6 +500,18 @@ impl LoadedModule {
         if !lazy.entries.iter().any(|(k, _, _)| k == name) {
             return Err(RuntimeError::KernelNotFound(name.to_owned()));
         }
+        if let Some(dir) = std::env::var_os("AMDA_DUMP_PTX_DIR") {
+            if let Some((_, start, end)) = lazy.entries.iter().find(|(k, _, _)| k == name) {
+                if let Some(body) = lazy.ptx_src.get(*start..*end) {
+                    let short: String = name.chars().take(120).collect();
+                    let _ = std::fs::create_dir_all(&dir);
+                    let _ = std::fs::write(
+                        std::path::Path::new(&dir).join(format!("{short}.ptx")),
+                        body,
+                    );
+                }
+            }
+        }
 
         let artifact = lazy.compiler.compile_ptx_single_kernel_lazy(
             &lazy.ptx_src,

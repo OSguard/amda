@@ -973,6 +973,17 @@ pub extern "C" fn nvmlDeviceGetHandleByPciBusId_v2(
                 return Ok(());
             }
         }
+        // `libcuda` (amda-cuda) reports synthetic `0000:00:<ordinal>.0` bus IDs from
+        // `cuDeviceGetPCIBusId`; PyTorch feeds those straight into NVML, so resolve them by ordinal.
+        if wanted.domain == 0 && wanted.bus == 0 && wanted.function == 0 {
+            let idx = wanted.device as usize;
+            if idx < count {
+                unsafe {
+                    *device = (idx + 1) as NvmlDeviceT;
+                }
+                return Ok(());
+            }
+        }
         Err(NvmlReturnT::NVML_ERROR_NOT_FOUND)
     })
 }

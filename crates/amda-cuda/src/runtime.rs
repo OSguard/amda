@@ -4000,6 +4000,281 @@ pub extern "C" fn cudaMallocFromPoolAsync(
     })
 }
 
+#[no_mangle]
+pub extern "C" fn cudaMemPoolSetAccess(
+    memPool: CudaMemPoolT,
+    _descList: *const crate::types::CUmemAccessDesc,
+    _count: usize,
+) -> CudaErrorT {
+    rt_try(|| {
+        if memPool.is_null() {
+            return CudaErrorT::CudaErrorInvalidResourceHandle;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaMemPoolTrimTo(
+    memPool: CudaMemPoolT,
+    _minBytesToKeep: usize,
+) -> CudaErrorT {
+    rt_try(|| {
+        if memPool.is_null() {
+            return CudaErrorT::CudaErrorInvalidResourceHandle;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceGetGraphMemAttribute(
+    device: c_int,
+    _attr: c_int,
+    value: *mut c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if device < 0 {
+            return CudaErrorT::CudaErrorInvalidDevice;
+        }
+        if value.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        unsafe {
+            *(value as *mut usize) = 0;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaDeviceSetGraphMemAttribute(
+    device: c_int,
+    _attr: c_int,
+    value: *mut c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if device < 0 {
+            return CudaErrorT::CudaErrorInvalidDevice;
+        }
+        if value.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cudaStreamBeginCaptureToGraph(
+    stream: CudaStreamT,
+    _graph: CudaGraphT,
+    _dependencies: *const CudaGraphNodeT,
+    _dependencyData: *const c_void,
+    _numDependencies: usize,
+    mode: CudaStreamCaptureMode,
+) -> CudaErrorT {
+    cudaStreamBeginCapture(stream, mode)
+}
+
+#[no_mangle]
+pub extern "C" fn cudaStreamGetCaptureInfo(
+    stream: CudaStreamT,
+    pCaptureStatus: *mut CudaStreamCaptureStatus,
+    pId: *mut u64,
+) -> CudaErrorT {
+    cudaStreamGetCaptureInfo_v2(
+        stream,
+        pCaptureStatus,
+        pId,
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+        core::ptr::null_mut(),
+    )
+}
+
+#[no_mangle]
+pub extern "C" fn cudaStreamUpdateCaptureDependencies(
+    stream: CudaStreamT,
+    _dependencies: *mut CudaGraphNodeT,
+    _numDependencies: usize,
+    _flags: c_uint,
+) -> CudaErrorT {
+    rt_try(|| map_cu_result(validate_stream(stream as CUstream).err().unwrap_or(CUresult::CUDA_SUCCESS)))
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGraphAddNode(
+    pGraphNode: *mut CudaGraphNodeT,
+    graph: CudaGraphT,
+    pDependencies: *const CudaGraphNodeT,
+    _dependencyData: *const c_void,
+    numDependencies: usize,
+    _nodeParams: *mut c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if pGraphNode.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        match graph_add_barrier_node_internal(
+            graph as CUgraph,
+            pDependencies as *const CUgraphNode,
+            numDependencies,
+        ) {
+            Ok(n) => {
+                unsafe {
+                    *pGraphNode = n as CudaGraphNodeT;
+                }
+                CudaErrorT::CudaSuccess
+            }
+            Err(e) => map_cu_result(e),
+        }
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGraphConditionalHandleCreate(
+    pHandle_out: *mut u64,
+    graph: CudaGraphT,
+    _ctx: *mut c_void,
+    defaultLaunchValue: c_uint,
+    _flags: c_uint,
+) -> CudaErrorT {
+    rt_try(|| {
+        if pHandle_out.is_null() || graph.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        unsafe {
+            *pHandle_out = u64::from(defaultLaunchValue).max(1);
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaUserObjectCreate(
+    object_out: *mut *mut c_void,
+    ptr: *mut c_void,
+    _destroy: *const c_void,
+    _initialRefcount: c_uint,
+    _flags: c_uint,
+) -> CudaErrorT {
+    rt_try(|| {
+        if object_out.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        unsafe {
+            *object_out = if ptr.is_null() {
+                std::ptr::dangling_mut::<c_void>()
+            } else {
+                ptr
+            };
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaUserObjectRelease(_object: *mut c_void, _count: c_uint) -> CudaErrorT {
+    CudaErrorT::CudaSuccess
+}
+
+#[no_mangle]
+pub extern "C" fn cudaGraphRetainUserObject(
+    _graph: CudaGraphT,
+    _object: *mut c_void,
+    _count: c_uint,
+    _flags: c_uint,
+) -> CudaErrorT {
+    CudaErrorT::CudaSuccess
+}
+
+#[no_mangle]
+pub extern "C" fn cudaKernelSetAttributeForDevice(
+    kernel: *const c_void,
+    attr: c_int,
+    val: c_int,
+    _device: c_int,
+) -> CudaErrorT {
+    if kernel.is_null() {
+        return CudaErrorT::CudaErrorInvalidValue;
+    }
+    let _ = (attr, val);
+    CudaErrorT::CudaSuccess
+}
+
+#[no_mangle]
+#[allow(clippy::too_many_arguments)]
+pub extern "C" fn cudaLibraryLoadFromFile(
+    library: *mut *mut c_void,
+    fileName: *const c_char,
+    jitOptions: *mut c_int,
+    jitOptionsValues: *mut *mut c_void,
+    numJitOptions: c_uint,
+    libraryOptions: *mut c_int,
+    libraryOptionValues: *mut *mut c_void,
+    numLibraryOptions: c_uint,
+) -> CudaErrorT {
+    rt_try(|| {
+        if let Err(e) = ensure_runtime_ctx() {
+            return e;
+        }
+        map_cu_result(crate::driver::cuLibraryLoadFromFile(
+            library,
+            fileName,
+            jitOptions,
+            jitOptionsValues,
+            numJitOptions,
+            libraryOptions,
+            libraryOptionValues,
+            numLibraryOptions,
+        ))
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaLibraryGetKernelCount(
+    count: *mut c_uint,
+    library: *mut c_void,
+) -> CudaErrorT {
+    rt_try(|| {
+        if count.is_null() || library.is_null() {
+            return CudaErrorT::CudaErrorInvalidValue;
+        }
+        unsafe {
+            *count = 0;
+        }
+        CudaErrorT::CudaSuccess
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn cudaLibraryGetGlobal(
+    _dptr: *mut *mut c_void,
+    _library: *mut c_void,
+    _symbolName: *const c_char,
+) -> CudaErrorT {
+    CudaErrorT::CudaErrorNotSupported
+}
+
+#[no_mangle]
+pub extern "C" fn cudaLibraryGetManaged(
+    _dptr: *mut *mut c_void,
+    _library: *mut c_void,
+    _symbolName: *const c_char,
+) -> CudaErrorT {
+    CudaErrorT::CudaErrorNotSupported
+}
+
+#[no_mangle]
+pub extern "C" fn cudaLibraryGetUnifiedFunction(
+    fptr: *mut *mut c_void,
+    library: *mut c_void,
+    symbolName: *const c_char,
+) -> CudaErrorT {
+    cudaLibraryGetKernel(fptr, library, symbolName)
+}
+
 #[cfg(all(target_os = "linux", not(test)))]
 include!(concat!(env!("OUT_DIR"), "/symver.rs"));
 

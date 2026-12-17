@@ -1273,6 +1273,7 @@ impl MockBackend {
             | IrOp::WarpShuffle { .. }
             | IrOp::WarpVote { .. }
             | IrOp::MmaSync { .. }
+            | IrOp::CvtFp8x2 { .. }
             | IrOp::Return => {}
         }
         Ok(next_pc)

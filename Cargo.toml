@@ -9,6 +9,7 @@ members = [
     "crates/amda-nccl",
     "crates/amda-nvml",
     "crates/amda-nvrtc",
+    "crates/amda-compat",
     "crates/amda-cli",
 ]
 resolver = "2"

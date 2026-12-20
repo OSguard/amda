@@ -27,7 +27,7 @@ use amda_compiler::{
     patch_ggml_fattn_dst_ptr, promote_threshold_from_env, tile_mfma_supported, CompileTier,
     Compiler, DecodedGgmlFattnLaunch, IrModule, WARP_PACK64_SUFFIX,
 };
-use amda_elf::KernelMetadata;
+use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{
     encode_aql_header, try_open_kfd_backend, AqlPacketType, CodeObjectId, DeviceBackend,
     DeviceInfo, FenceScope, HalError, KernelDispatchPacket, KernelHandle, MockBackend, QueueId,
@@ -405,9 +405,32 @@ fn disable_warp_pack_env() -> bool {
     *VAL.get_or_init(|| std::env::var("AMDA_DISABLE_WARP_PACK").as_deref() == Ok("1"))
 }
 
-fn async_system_fence_env() -> bool {
-    static VAL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *VAL.get_or_init(|| std::env::var_os("AMDA_ASYNC_SYSTEM_FENCE").is_some_and(|v| v == "1"))
+// Eager async dispatches use agent-scope acquire/release by default. On gfx1030
+// (RX 6800 XT) that produced intermittently stale results between dependent eager
+// kernels, so default to system scope there. AMDA_ASYNC_SYSTEM_FENCE=0/1 overrides.
+fn async_system_fence(isa: IsaTarget, setting: Option<&str>) -> bool {
+    match setting {
+        Some("1") => true,
+        Some("0") => false,
+        _ => isa == IsaTarget::Gfx1030,
+    }
+}
+
+fn async_system_fence_env(isa: IsaTarget) -> bool {
+    static VAL: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
+    let setting = VAL.get_or_init(|| std::env::var("AMDA_ASYNC_SYSTEM_FENCE").ok());
+    async_system_fence(isa, setting.as_deref())
+}
+
+#[cfg(test)]
+#[test]
+fn gfx1030_async_system_fence_default_and_overrides() {
+    assert!(async_system_fence(IsaTarget::Gfx1030, None));
+    assert!(!async_system_fence(IsaTarget::Gfx1030, Some("0")));
+    for isa in [IsaTarget::Gfx942, IsaTarget::Gfx1100] {
+        assert!(!async_system_fence(isa, None));
+        assert!(async_system_fence(isa, Some("1")));
+    }
 }
 
 fn disable_mmvq_fastpath_env() -> bool {
@@ -2381,7 +2404,7 @@ impl Context {
             pkt.kernarg_address = ptr;
         }
 
-        let force_sys = async_system_fence_env();
+        let force_sys = async_system_fence_env(self.device_info.isa);
         let need_sys_acquire = self.needs_sys_acquire.swap(false, Ordering::AcqRel);
         let acquire_scope = if force_sys || !already_dirty || ring_wrapped || need_sys_acquire {
             FenceScope::System

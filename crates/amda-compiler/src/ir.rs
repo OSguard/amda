@@ -2617,6 +2617,13 @@ fn lower_instruction(
                 lhs,
                 rhs,
             };
+            if inst_ty == IrType::I32
+                && matches!(op, BinOp::Add | BinOp::Sub)
+                && inst.modifiers.iter().any(|m| m == "sat")
+            {
+                integer::saturate(IrInst { pred, op: bin_op }, ctx, out);
+                return Ok(());
+            }
             if inst.modifiers.iter().any(|m| m == "sat") && inst_ty == IrType::F32 {
                 out.push(IrInst { pred, op: bin_op });
                 emit_clamp_f32_unit(dst, pred, out);
@@ -4569,6 +4576,8 @@ fn lower_tuple_pack_mov(
     Ok(())
 }
 
+mod integer;
+
 fn try_lower_packed_cvt(
     inst: &PtxInstruction,
     pred: Option<IrPredGuard>,
@@ -4576,6 +4585,9 @@ fn try_lower_packed_cvt(
     out: &mut Vec<IrInst>,
 ) -> Result<Option<()>, CompileError> {
     let has = |m: &str| inst.modifiers.iter().any(|x| x == m);
+    if has("pack") {
+        return integer::pack(inst, pred, ctx, out).map(Some);
+    }
     if has("f16x2") && (has("e4m3x2") || has("e5m2x2")) && inst.operands.len() >= 2 {
         let op = if has("e5m2x2") {
             Fp8x2CvtOp::E5m2x2ToF16x2
@@ -14643,6 +14655,27 @@ mod track1_hecbench_tests {
         let llvm = emit_llvm_ir(&ir, target);
         validate_llvm_ir(&llvm).unwrap_or_else(|e| panic!("invalid LLVM IR: {e}\n{llvm}"));
         (ir, llvm)
+    }
+
+    #[test]
+    fn signed_saturation_and_subword_pack_expand_before_codegen() {
+        let ptx = r#".version 8.0
+.target sm_80
+.address_size 64
+.entry sat() {
+.reg .b32 %r<4>;
+mov.u32 %r0, %tid.x;
+add.sat.s32 %r1, %r0, 2147483647;
+sub.sat.s32 %r2, %r1, %r0;
+cvt.pack.sat.s8.s32.b32 %r0, %r1, %r2, %r0;
+cvt.pack.sat.u16.s32 %r3, %r1, %r2;
+ret;
+}"#;
+        let (ir, llvm) = lower_and_emit(ptx, IsaTarget::Gfx1030);
+        assert!(llvm.matches("ashr i32").count() >= 4);
+        assert!(llvm.contains("shl i32"));
+        assert!(ir.kernels[0].llvm_spans.is_empty());
+        crate::compile_tier0_native(&ir, IsaTarget::Gfx1030).unwrap();
     }
 
     #[test]

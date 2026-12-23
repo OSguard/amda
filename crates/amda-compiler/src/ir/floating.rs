@@ -163,6 +163,24 @@ pub(crate) fn native_mode(span: &LlvmSpan) -> Option<(u8, bool)> {
     None
 }
 
+/// Memory, move and simple integer operations never read the FP mode. Control
+/// flow is excluded: every block begins and ends in the default mode.
+pub(crate) fn ignores_mode(op: &IrOp) -> bool {
+    match op {
+        IrOp::LoadParam { .. }
+        | IrOp::Load { .. }
+        | IrOp::Store { .. }
+        | IrOp::Mov { .. }
+        | IrOp::Selp { .. }
+        | IrOp::CvtaToGlobal { .. }
+        | IrOp::CvtaToShared { .. } => true,
+        IrOp::Bin { op, ty, .. } => !ty.is_float_ty() && !matches!(op, BinOp::Div | BinOp::Rem),
+        IrOp::Mad { ty, .. } | IrOp::Setp { ty, .. } => !ty.is_float_ty(),
+        IrOp::Cvt { dst_ty, src_ty, .. } => !dst_ty.is_float_ty() && !src_ty.is_float_ty(),
+        _ => false,
+    }
+}
+
 // Unsupported modifiers are hints for Auto. Forced Tier 0 and the
 // no-LLVM fallback retain the original instruction, including approximate
 // div/rcp/sqrt and unflushed inputs for operations without a native mode.
@@ -1053,6 +1071,37 @@ setp.lt.ftz.f32 %q,%f1,%f2;\nmax.ftz.f32 %f0,%f1,%f2;\nst.global.f32 [%rd],%f0;"
             let rsrc1 = image.kernel_descriptors[0].compute_pgm_rsrc1;
             assert_eq!((rsrc1 >> 16) & 3, denorm_mode_32);
         }
+    }
+
+    #[test]
+    fn native_mode_changes_are_shared_by_neighbours() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = r#".version 8.0
+.target sm_80
+.address_size 64
+.entry shared_mode(.param .u64 p) {
+.reg .f32 %f<4>;
+.reg .u64 %rd;
+ld.param.u64 %rd,[p];
+ld.global.f32 %f0,[%rd];
+add.ftz.f32 %f1,%f0,%f0;
+ld.global.f32 %f2,[%rd+4];
+mul.ftz.f32 %f1,%f1,%f2;
+fma.rn.ftz.f32 %f1,%f1,%f2,%f0;
+add.f32 %f3,%f1,%f0;
+st.global.f32 [%rd],%f3;
+ret;
+}"#;
+        let ir = lower_ptx_to_ir(&parse_ptx(ptx).unwrap(), target).unwrap();
+        let asm = compile_tier0_native(&ir, target).unwrap().full_disasm;
+        assert_eq!(asm.matches("s_denorm_mode").count(), 2);
+        let last = asm.rfind("s_denorm_mode").unwrap();
+        assert!(last < asm.rfind("v_add_f32").unwrap());
+        // A branch target may be reached in the default mode only.
+        let split = ptx.replace("mul.ftz", "$L:\nmul.ftz");
+        let ir = lower_ptx_to_ir(&parse_ptx(&split).unwrap(), target).unwrap();
+        let asm = compile_tier0_native(&ir, target).unwrap().full_disasm;
+        assert_eq!(asm.matches("s_denorm_mode").count(), 4);
     }
 
     #[test]

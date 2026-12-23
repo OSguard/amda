@@ -1441,6 +1441,7 @@ fn emit_kernel_native(
     let mut modes = kernel.llvm_spans.iter().filter_map(|s| {
         crate::ir::floating::native_mode(s).map(|mode| (s.start_pc as usize, mode))
     }).peekable();
+    let mut current = (0u8, false);
     let mut inst_idx = 0usize;
     while inst_idx < kernel.insts.len() {
         if !vec4_pcs.is_empty()
@@ -1457,23 +1458,22 @@ fn emit_kernel_native(
             inst_idx += 4;
             continue;
         }
-        let (mode, ftz) = modes
-            .next_if(|(pc, _)| *pc == inst_idx)
-            .map(|(_, mode)| mode)
-            .unwrap_or_default();
-        if ftz {
-            e.emit_denorm_f32(true);
+        let inst = &kernel.insts[inst_idx];
+        // Leave MODE alone across instructions it does not affect, so that a
+        // run of .ftz arithmetic switches once instead of around every operation.
+        let wanted = match modes.next_if(|(pc, _)| *pc == inst_idx) {
+            Some((_, mode)) => mode,
+            None if crate::ir::floating::ignores_mode(&inst.op) => current,
+            None => (0, false),
+        };
+        if wanted.0 != current.0 {
+            e.emit_round(wanted.0);
         }
-        if mode != 0 {
-            e.emit_round(mode);
+        if wanted.1 != current.1 {
+            e.emit_denorm_f32(wanted.1);
         }
-        emit_ir_inst(&mut e, kernel, alloc, inst_idx, &kernel.insts[inst_idx])?;
-        if mode != 0 {
-            e.emit_round(0);
-        }
-        if ftz {
-            e.emit_denorm_f32(false);
-        }
+        current = wanted;
+        emit_ir_inst(&mut e, kernel, alloc, inst_idx, inst)?;
         inst_idx += 1;
     }
 

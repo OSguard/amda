@@ -26,6 +26,7 @@ pub mod q4_gemv;
 pub mod tier;
 pub mod tile;
 pub mod tile_m8;
+pub mod tile_tuner;
 pub mod zstd_dec;
 
 pub use aot::{
@@ -104,10 +105,11 @@ pub use fusion::{
     GemmEpilogueMatch,
 };
 pub use ggml_fingerprint::{
-    fingerprint_ggml_fattn_tile, fingerprint_ggml_mmq, fingerprint_ggml_mmq_few,
+    classify_ir_param_roles, compute_ir_signature, fingerprint_ggml_fattn_tile,
+    fingerprint_ggml_mmq, fingerprint_ggml_mmq_few, fingerprint_ggml_mmq_few_with_ir,
     fingerprint_ggml_mmvq, fingerprint_ggml_quantize_q8_1, fingerprint_ggml_rms_norm_f32,
-    parse_itanium_template, ItaniumTemplateArg, ItaniumTemplateInfo, ParsedGgmlMmqFewSymbol,
-    QuantizeQ8ArgMap, RmsNormArgMap,
+    parse_itanium_template, IrSignature, ItaniumTemplateArg, ItaniumTemplateInfo, ParamRole,
+    ParsedGgmlMmqFewSymbol, QuantizeQ8ArgMap, RmsNormArgMap,
 };
 pub use hybrid_ops::{
     decode_ggml_bf16_gemv_launch, decode_ggml_concat_non_cont_u32_launch,
@@ -267,6 +269,7 @@ pub use tile_m8::{
     TILE_STREAMK_GEMM_F16, TILE_STREAMK_GEMM_LDS_BYTES, TILE_STREAMK_KERNARG_BYTES,
     TILE_STREAMK_LT_KERNARG_BYTES, TILE_STREAMK_PARTIAL_ELEMS,
 };
+pub use tile_tuner::*;
 
 use amda_elf::{
     build_hsaco_with_rodata, parse_hsaco, AmdhsaKernelDescriptor, HsacoImage, IsaTarget,

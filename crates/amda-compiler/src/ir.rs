@@ -8666,6 +8666,7 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let _ = writeln!(out, "declare double @llvm.fma.f64(double, double, double) #1");
     let _ = writeln!(out, "declare half @llvm.fabs.f16(half) #1");
     let _ = writeln!(out, "declare i1 @llvm.is.fpclass.f32(float, i32 immarg) #1");
+    let _ = writeln!(out, "declare float @llvm.canonicalize.f32(float) #1");
     let _ = writeln!(out, "declare float @llvm.fabs.f32(float) #1");
     let _ = writeln!(out, "declare double @llvm.fabs.f64(double) #1");
     let _ = writeln!(out, "declare float @llvm.sqrt.f32(float) #1");
@@ -8927,6 +8928,11 @@ struct LlvmEmitter<'a> {
     tmp_id: usize,
     bb_id: usize,
     ftz: Option<IrType>,
+    ftz_inputs: bool,
+    f32_flush: floating::F32Flush,
+    /// Registers whose pending flush is applied when their bits are read.
+    deferred: Vec<bool>,
+    raw_reads: bool,
     block_terminated: bool,
     current_pc: u32,
     used_no_fine_grained_md: bool,
@@ -8959,6 +8965,10 @@ impl<'a> LlvmEmitter<'a> {
             tmp_id: 0,
             bb_id: 0,
             ftz: None,
+            ftz_inputs: false,
+            f32_flush: floating::f32_flush(kernel),
+            deferred: floating::deferred_flushes(kernel),
+            raw_reads: false,
             block_terminated: false,
             current_pc: 0,
             used_no_fine_grained_md: false,
@@ -9016,13 +9026,16 @@ impl<'a> LlvmEmitter<'a> {
             "  {tmp} = load {}, ptr addrspace(5) {slot}, align {align}",
             rty.llvm_ty()
         );
+        if self.deferred[reg as usize] && !self.raw_reads {
+            return (self.flush(&tmp, rty), rty);
+        }
         (tmp, rty)
     }
 
     fn store_reg(&mut self, reg: u32, val: &str, val_ty: IrType) {
         let dst_ty = self.reg_ty(reg);
         let flushed;
-        let val = if self.ftz == Some(val_ty) {
+        let val = if self.ftz == Some(val_ty) && !self.deferred[reg as usize] {
             flushed = self.flush(val, val_ty);
             &flushed
         } else {
@@ -9177,7 +9190,7 @@ impl<'a> LlvmEmitter<'a> {
 
     fn eval_operand(&mut self, op: &IrOperand, expected_ty: IrType) -> String {
         let v = self.eval_operand_raw(op, expected_ty);
-        if self.ftz == Some(expected_ty) {
+        if self.ftz_inputs && self.ftz == Some(expected_ty) {
             self.flush(&v, expected_ty)
         } else {
             v
@@ -9596,6 +9609,13 @@ impl<'a> LlvmEmitter<'a> {
     }
 
     fn emit_op(&mut self, op: &IrOp) {
+        let raw_reads = self.raw_reads;
+        self.raw_reads |= floating::passes_deferred(op, &self.deferred);
+        self.emit_op_body(op);
+        self.raw_reads = raw_reads;
+    }
+
+    fn emit_op_body(&mut self, op: &IrOp) {
         match op {
             IrOp::Label(_) | IrOp::Branch(_) => {}
             IrOp::LoadParam {
@@ -12095,14 +12115,10 @@ impl<'a> LlvmEmitter<'a> {
                 round_int,
                 sat,
             } => {
+                // These flush subnormal inputs themselves or leave them unspecified.
+                self.raw_reads = *ftz || floating::leaves_subnormals_open(custom);
                 if *ftz {
-                    self.ftz = Some(match **op {
-                        IrOp::Bin { ty, .. }
-                        | IrOp::Mad { ty, .. }
-                        | IrOp::Neg { ty, .. }
-                        | IrOp::Abs { ty, .. } => ty,
-                        _ => IrType::F32,
-                    });
+                    self.begin_ftz(*mode, op, *round_int, *propagate_nan);
                 }
                 if *precise {
                     self.precise_f32(op);
@@ -12112,6 +12128,7 @@ impl<'a> LlvmEmitter<'a> {
                     self.floating(*mode, op, *round_int, *sat);
                 }
                 self.ftz = None;
+                self.raw_reads = false;
             }
             LlvmCustomOp::Clz { dst, src, is_64 } => {
                 let ty = if *is_64 { IrType::U64 } else { IrType::U32 };
@@ -13071,20 +13088,14 @@ fn emit_llvm_kernel_with_attr(
             let _ = write!(out, "{} %arg_{}", p.ty.llvm_ty(), p.name);
         }
     }
-    // Keep IEEE denormals for both unmarked operations and intermediate
-    // values. PTX flushes only at the marked operation's boundaries.
-    if kernel
-        .llvm_spans
-        .iter()
-        .any(|s| matches!(s.op, LlvmCustomOp::Floating { ftz: true, .. }))
-    {
-        let _ = writeln!(
-            out,
-            ") #{attr_idx} \"denormal-fp-math-f32\"=\"ieee,ieee\" {{"
-        );
+    // Without the attribute LLVM keeps IEEE denormals. That suits kernels that
+    // mix .ftz with unmarked operations: each marked operation flushes itself.
+    let denormals = if floating::f32_flush(kernel) == floating::F32Flush::Kernel {
+        crate::llvm_toolchain::FLUSH_F32_DENORMALS_ATTR
     } else {
-        let _ = writeln!(out, ") #{attr_idx} {{");
-    }
+        ""
+    };
+    let _ = writeln!(out, ") #{attr_idx} {denormals}{{");
     let _ = writeln!(out, "entry:");
     let _ = writeln!(
         out,
@@ -13526,7 +13537,8 @@ fn detect_single_param_global_origins(kernel: &IrKernel) -> Vec<Option<u32>> {
         .collect()
 }
 
-fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
+/// The register written by `op`, except for the four outputs of `MmaSync`.
+fn op_dst(op: &IrOp) -> Option<u32> {
     match op {
         IrOp::Load { dst, .. }
         | IrOp::LoadParam { dst, .. }
@@ -13547,21 +13559,30 @@ fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
         | IrOp::Dp4a { dst, .. }
         | IrOp::WarpShuffle { dst, .. }
         | IrOp::WarpVote { dst, .. }
-        | IrOp::CvtFp8x2 { dst, .. } => *dst == reg,
-        IrOp::Atomic { dst, .. } => *dst == Some(reg),
-        IrOp::MmaSync { dsts, .. } => dsts.contains(&reg),
-        IrOp::Store { .. }
+        | IrOp::CvtFp8x2 { dst, .. } => Some(*dst),
+        IrOp::Atomic { dst, .. } => *dst,
+        IrOp::MmaSync { .. }
+        | IrOp::Store { .. }
         | IrOp::Label(_)
         | IrOp::Branch(_)
         | IrOp::Barrier
         | IrOp::MemBar
-        | IrOp::Return => false,
+        | IrOp::Return => None,
+    }
+}
+
+fn op_writes_reg(op: &IrOp, reg: u32) -> bool {
+    match op {
+        IrOp::MmaSync { dsts, .. } => dsts.contains(&reg),
+        _ => op_dst(op) == Some(reg),
     }
 }
 
 fn custom_op_writes_reg(op: &LlvmCustomOp, reg: u32) -> bool {
     match op {
+        LlvmCustomOp::Floating { op, .. } => op_writes_reg(op, reg),
         LlvmCustomOp::VolatileLoad { dst, .. }
+        | LlvmCustomOp::CvtRound { dst, .. }
         | LlvmCustomOp::Clz { dst, .. }
         | LlvmCustomOp::Popc { dst, .. }
         | LlvmCustomOp::Brev { dst, .. } => *dst == reg,

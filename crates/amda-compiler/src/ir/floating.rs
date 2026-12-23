@@ -9,8 +9,11 @@ pub(super) fn attach(inst: &PtxInstruction, start: usize, ctx: &mut LowerCtx<'_>
     let propagate_nan = matches!(inst.opcode.as_str(), "min" | "max")
         && (has("NaN") || has("nan"))
         && (has("f16") || has("f32"));
+    // A span without any control records that subnormals do not matter.
+    let unspecified = inst.opcode == "fma" && has("mma");
     if !precise
         && !propagate_nan
+        && !unspecified
         && !inst
             .modifiers
             .iter()
@@ -169,16 +172,376 @@ pub(crate) fn prefers_llvm(k: &IrKernel) -> bool {
         .any(|s| matches!(s.op, LlvmCustomOp::Floating { .. }) && native_mode(s).is_none())
 }
 
+fn op_has_type(op: &IrOp, wanted: &[IrType]) -> bool {
+    match op {
+        IrOp::Cvt { dst_ty, src_ty, .. } => wanted.contains(dst_ty) || wanted.contains(src_ty),
+        IrOp::Bin { ty, .. }
+        | IrOp::Mad { ty, .. }
+        | IrOp::Neg { ty, .. }
+        | IrOp::Abs { ty, .. }
+        | IrOp::UnaryMath { ty, .. }
+        | IrOp::Setp { ty, .. }
+        | IrOp::Atomic { ty, .. } => wanted.contains(ty),
+        _ => false,
+    }
+}
+
+/// Conversions whose result is the same whether or not f32 subnormals are
+/// flushed: the f32 side is never subnormal, or a subnormal rounds to zero.
+fn cvt_ignores_denormals(
+    mode: u8,
+    dst_ty: IrType,
+    src_ty: IrType,
+    round_int: Option<FloatRoundIntMode>,
+) -> bool {
+    use IrType::{F16, F32};
+    match (dst_ty, src_ty) {
+        (F32, F16) => round_int.is_none(),
+        (F16, F32) => mode == 0,
+        (F32, F32) => matches!(
+            round_int,
+            Some(FloatRoundIntMode::Rzi | FloatRoundIntMode::Rni)
+        ),
+        (F32, s) => !s.is_float_ty(),
+        (d, F32) if !d.is_float_ty() => !matches!(
+            round_int,
+            Some(FloatRoundIntMode::Rmi | FloatRoundIntMode::Rpi)
+        ),
+        _ => false,
+    }
+}
+
+/// `clean` marks registers that cannot hold an f32 subnormal.
+fn is_clean(v: &IrOperand, clean: &[bool]) -> bool {
+    match v {
+        IrOperand::Reg(r) => clean.get(*r as usize) == Some(&true),
+        IrOperand::ImmF64(v) => !(*v as f32).is_subnormal(),
+        _ => false,
+    }
+}
+
+/// Whether the result of `op` cannot be an f32 subnormal, even without `.ftz`.
+fn yields_clean(op: &IrOp, clean: &[bool]) -> bool {
+    use IrType::{F16, F32};
+    match op {
+        IrOp::Cvt {
+            dst_ty: F32,
+            src_ty,
+            ..
+        } => *src_ty == F16 || !src_ty.is_float_ty(),
+        IrOp::Mov { src, .. } | IrOp::Neg { ty: F32, src, .. } | IrOp::Abs { ty: F32, src, .. } => {
+            is_clean(src, clean)
+        }
+        IrOp::Selp { a: x, b: y, .. }
+        | IrOp::Bin {
+            op: BinOp::Min | BinOp::Max,
+            ty: F32,
+            lhs: x,
+            rhs: y,
+            ..
+        } => is_clean(x, clean) && is_clean(y, clean),
+        _ => false,
+    }
+}
+
+/// Whether `.ftz` on an f32 operation can change its result.
+fn ftz_matters(mode: u8, op: &IrOp, round_int: Option<FloatRoundIntMode>, clean: &[bool]) -> bool {
+    use IrType::F32;
+    match op {
+        IrOp::Cvt {
+            dst_ty,
+            src_ty: F32,
+            src,
+            ..
+        } => !is_clean(src, clean) && !cvt_ignores_denormals(mode, *dst_ty, F32, round_int),
+        IrOp::Cvt { dst_ty, src_ty, .. } => {
+            !cvt_ignores_denormals(mode, *dst_ty, *src_ty, round_int)
+        }
+        IrOp::Setp { lhs, rhs, .. }
+        | IrOp::Bin {
+            op: BinOp::Min | BinOp::Max,
+            lhs,
+            rhs,
+            ..
+        } => !is_clean(lhs, clean) || !is_clean(rhs, clean),
+        IrOp::Neg { src, .. } | IrOp::Abs { src, .. } => !is_clean(src, clean),
+        _ => true,
+    }
+}
+
+/// Whether an operation without `.ftz` could tell a flushing MODE from an
+/// IEEE one.
+fn needs_denormals(op: &IrOp, clean: &[bool]) -> bool {
+    use IrType::{Bf16, F32};
+    match op {
+        IrOp::CvtFp8x2 { .. } => true,
+        // exp2 is 1 throughout the subnormal range. So is the exp2 inside
+        // __amda_tanh_f32, which makes its result zero there.
+        IrOp::UnaryMath {
+            op: UnaryMathOp::Ex2 | UnaryMathOp::Tanh,
+            ty: F32,
+            ..
+        } => false,
+        // PTX leaves subnormal handling in mma.sync unspecified.
+        IrOp::MmaSync { .. } => false,
+        // Sign changes are bit operations for every type but bf16.
+        IrOp::Neg { .. } | IrOp::Abs { ty: F32, .. } => false,
+        IrOp::Bin {
+            op: BinOp::Min | BinOp::Max,
+            ty: F32,
+            lhs,
+            rhs,
+            ..
+        }
+        | IrOp::Setp {
+            ty: F32, lhs, rhs, ..
+        } => !is_clean(lhs, clean) || !is_clean(rhs, clean),
+        IrOp::Cvt { dst_ty, src_ty, .. } => {
+            op_has_type(op, &[F32, Bf16]) && !cvt_ignores_denormals(0, *dst_ty, *src_ty, None)
+        }
+        _ => op_has_type(op, &[F32, Bf16]),
+    }
+}
+
+/// A span without any control: arithmetic expanded from mma.sync, see `attach`.
+pub(super) fn leaves_subnormals_open(op: &LlvmCustomOp) -> bool {
+    matches!(
+        op,
+        LlvmCustomOp::Floating {
+            mode: 0,
+            ftz: false,
+            precise: false,
+            propagate_nan: false,
+            ..
+        }
+    )
+}
+
+/// How the `.ftz` f32 operations of a kernel flush subnormals.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum F32Flush {
+    /// No subnormal can reach any of them.
+    Unneeded,
+    /// By hardware. Nothing else in the kernel can observe the difference.
+    /// nvcc `-ftz=true` (part of `-use_fast_math`) produces such kernels.
+    Kernel,
+    /// With explicit code, because other operations need IEEE subnormals.
+    PerOperation,
+}
+
+pub(super) fn f32_flush(k: &IrKernel) -> F32Flush {
+    use IrType::{Bf16, F32};
+    let mut clean = vec![false; k.reg_types.len()];
+    let mut spans = k.llvm_spans.iter().peekable();
+    let mut needed = false;
+    let mut observed = false;
+    let mut pc = 0;
+    while pc < k.insts.len() {
+        let span = spans.next_if(|s| s.start_pc as usize == pc);
+        let end = span.map_or(pc, |s| s.end_pc as usize);
+        let mut flushed = false;
+        match span.map(|s| &s.op) {
+            Some(LlvmCustomOp::Floating {
+                ftz: true,
+                mode,
+                op,
+                round_int,
+                ..
+            }) => {
+                flushed = op_has_type(op, &[F32]);
+                needed |= flushed && ftz_matters(*mode, op, *round_int, &clean);
+            }
+            Some(op) if leaves_subnormals_open(op) => {}
+            Some(LlvmCustomOp::Floating {
+                mode,
+                op,
+                round_int,
+                ..
+            }) => match **op {
+                IrOp::Cvt { dst_ty, src_ty, .. } => {
+                    observed |= op_has_type(op, &[F32, Bf16])
+                        && !cvt_ignores_denormals(*mode, dst_ty, src_ty, *round_int);
+                }
+                _ => observed |= needs_denormals(op, &clean),
+            },
+            Some(LlvmCustomOp::CvtRound {
+                dst_ty,
+                src_ty,
+                round_int,
+                ..
+            }) => {
+                observed |= ([F32, Bf16].contains(dst_ty) || [F32, Bf16].contains(src_ty))
+                    && !cvt_ignores_denormals(0, *dst_ty, *src_ty, *round_int);
+            }
+            // Emitted as <2 x half> operations, which have their own mode bits.
+            Some(LlvmCustomOp::F16x2 { .. }) => {}
+            _ => {
+                observed |= k.insts[pc..=end]
+                    .iter()
+                    .any(|i| needs_denormals(&i.op, &clean));
+            }
+        }
+        for i in &k.insts[pc..=end] {
+            if matches!(i.op, IrOp::Label(_)) {
+                clean.fill(false);
+            } else if let IrOp::MmaSync { dsts, .. } = &i.op {
+                for dst in dsts {
+                    clean[*dst as usize] = false;
+                }
+            } else if let Some(dst) = op_dst(&i.op) {
+                let dst = dst as usize;
+                clean[dst] =
+                    (flushed || yields_clean(&i.op, &clean)) && (i.pred.is_none() || clean[dst]);
+            }
+        }
+        pc = end + 1;
+    }
+    match (needed, observed) {
+        (false, _) => F32Flush::Unneeded,
+        (true, false) => F32Flush::Kernel,
+        (true, true) => F32Flush::PerOperation,
+    }
+}
+
+/// Copies and clamps that can leave the flush of their inputs to the readers
+/// of their result.
+pub(super) fn passes_deferred(op: &IrOp, deferred: &[bool]) -> bool {
+    let ready = |v: &IrOperand| match v {
+        IrOperand::Reg(r) => deferred[*r as usize],
+        v => is_clean(v, &[]),
+    };
+    match op {
+        IrOp::Mov {
+            dst,
+            ty: IrType::F32,
+            src,
+        } => deferred[*dst as usize] && ready(src),
+        IrOp::Selp {
+            dst,
+            ty: IrType::F32,
+            a: x,
+            b: y,
+            ..
+        }
+        | IrOp::Bin {
+            dst,
+            op: BinOp::Min | BinOp::Max,
+            ty: IrType::F32,
+            lhs: x,
+            rhs: y,
+        } => deferred[*dst as usize] && ready(x) && ready(y),
+        _ => false,
+    }
+}
+
+/// In flush mode, LLVM may fold an operation away and with it the flush, for
+/// example x * 1.0 to x. A canonicalize on every result prevents that, but it
+/// also stands between operations LLVM would combine or schedule together.
+///
+/// Arithmetic treats subnormal inputs as zero in this mode. So the flush can
+/// wait until something reads the bits of the register, such as a store.
+/// That needs every definition of the register to be a flushed value: a
+/// loaded value has to keep its bits.
+pub(super) fn deferred_flushes(k: &IrKernel) -> Vec<bool> {
+    use IrType::F32;
+    if f32_flush(k) != F32Flush::Kernel {
+        return vec![false; k.reg_types.len()];
+    }
+    let mut deferred: Vec<bool> = k.reg_types.iter().map(|ty| *ty == F32).collect();
+    let spans: HashMap<u32, &LlvmSpan> = k.llvm_spans.iter().map(|s| (s.start_pc, s)).collect();
+    loop {
+        let mut changed = false;
+        let mut pc = 0;
+        while pc < k.insts.len() {
+            let span = spans.get(&(pc as u32));
+            let end = span.map_or(pc, |s| s.end_pc as usize);
+            let flushed = span.is_some_and(|s| match &s.op {
+                LlvmCustomOp::Floating { ftz: true, op, .. } => op_has_type(op, &[F32]),
+                op => leaves_subnormals_open(op),
+            });
+            for i in &k.insts[pc..=end] {
+                if let IrOp::MmaSync { dsts, .. } = &i.op {
+                    for dst in dsts {
+                        changed |= std::mem::take(&mut deferred[*dst as usize]);
+                    }
+                }
+                let Some(dst) = op_dst(&i.op) else { continue };
+                if deferred[dst as usize]
+                    && !flushed
+                    && !yields_clean(&i.op, &[])
+                    && !passes_deferred(&i.op, &deferred)
+                {
+                    deferred[dst as usize] = false;
+                    changed = true;
+                }
+            }
+            pc = end + 1;
+        }
+        if !changed {
+            return deferred;
+        }
+    }
+}
+
 impl LlvmEmitter<'_> {
+    /// Selects the flushes `emit_op` applies to the operation that follows.
+    pub(super) fn begin_ftz(
+        &mut self,
+        mode: u8,
+        op: &IrOp,
+        round_int: Option<FloatRoundIntMode>,
+        propagate_nan: bool,
+    ) {
+        let ty = match op {
+            IrOp::Bin { ty, .. }
+            | IrOp::Mad { ty, .. }
+            | IrOp::Neg { ty, .. }
+            | IrOp::Abs { ty, .. } => *ty,
+            IrOp::Cvt { dst_ty, src_ty, .. }
+                if cvt_ignores_denormals(mode, *dst_ty, *src_ty, round_int) =>
+            {
+                return;
+            }
+            _ => IrType::F32,
+        };
+        self.ftz = Some(ty);
+        // In flush mode the hardware treats subnormal inputs of these as zero.
+        // LLVM may still fold x * 1.0 to x. See `deferred_flushes`.
+        self.ftz_inputs = !(self.f32_flush == F32Flush::Kernel
+            && ty == IrType::F32
+            && !propagate_nan
+            && matches!(
+                op,
+                IrOp::Mad { .. }
+                    | IrOp::Setp { .. }
+                    | IrOp::Bin {
+                        op: BinOp::Add | BinOp::Sub | BinOp::Mul | BinOp::Min | BinOp::Max,
+                        ..
+                    }
+            ));
+    }
+
     fn instruction(&mut self, rhs: String) -> String {
         let r = self.next_tmp();
         let _ = writeln!(self.out, "  {r} = {rhs}");
         r
     }
 
-    // Classify both signs of subnormal directly on AMDGPU. Avoid arithmetic
+    // With flushing enabled for the whole kernel, canonicalize is at most one
+    // instruction and disappears for results of arithmetic. Otherwise
+    // classify both signs of subnormal directly and avoid arithmetic
     // comparisons that might themselves flush a denormal.
     pub(super) fn flush(&mut self, v: &str, ty: IrType) -> String {
+        if ty == IrType::F32 {
+            match self.f32_flush {
+                F32Flush::Unneeded => return v.into(),
+                F32Flush::Kernel => {
+                    return self
+                        .instruction(format!("call float @llvm.canonicalize.f32(float {v})"));
+                }
+                F32Flush::PerOperation => {}
+            }
+        }
         let (it, exp, sign) = match ty {
             IrType::F32 => ("i32", 0x7f800000, -2147483648i64),
             IrType::F16 => ("i16", 0x7c00, -32768),
@@ -567,6 +930,131 @@ ret;
                 .contains(mode));
         }
     }
+    // Arithmetic as nvcc -use_fast_math writes it, with the unmarked
+    // operations it leaves in between.
+    const FLUSHED: &str = r#".version 8.0
+.target sm_80
+.address_size 64
+.entry flushed(.param .u64 p) {
+.reg .f32 %f<8>;
+.reg .b16 %h;
+.reg .b32 %r;
+.reg .pred %q;
+.reg .u64 %rd;
+ld.param.u64 %rd,[p];
+ld.global.f32 %f0,[%rd];
+ld.global.b16 %h,[%rd+4];
+cvt.f32.f16 %f1,%h;
+mul.ftz.f32 %f2,%f0,%f1;
+mov.b32 %r,%f2;
+add.ftz.f32 %f3,%f2,%r;
+fma.rn.ftz.sat.f32 %f4,%f3,%f0,%f1;
+cvt.rzi.f32.f32 %f5,%f4;
+tanh.approx.f32 %f5,%f5;
+setp.lt.ftz.f32 %q,%f0,%f5;
+@%q neg.ftz.f32 %f4,%f0;
+min.ftz.f32 %f6,%f4,%f0;
+cvt.rn.f16.f32 %h,%f6;
+st.global.b16 [%rd+4],%h;
+st.global.f32 [%rd],%f6;
+ret;
+}"#;
+
+    fn llvm_for(ptx: &str, target: IsaTarget) -> String {
+        let ir = lower_ptx_to_ir(&parse_ptx(ptx).unwrap(), target).unwrap();
+        let llvm = emit_llvm_ir(&ir, target);
+        validate_llvm_ir(&llvm).unwrap();
+        llvm
+    }
+
+    #[test]
+    fn uniform_ftz_becomes_a_kernel_mode() {
+        let target = IsaTarget::Gfx1030;
+        let attr = crate::llvm_toolchain::FLUSH_F32_DENORMALS_ATTR;
+        let llvm = llvm_for(FLUSHED, target);
+        assert!(llvm.contains(attr));
+        assert!(!llvm.contains("= call i1 @llvm.is.fpclass.f32"));
+        assert!(llvm.contains("= call float @llvm.canonicalize.f32"));
+        // mma.sync leaves subnormals unspecified, also when it is expanded.
+        let mma = "mma.sync.aligned.m16n8k8.row.col.f32.f16.f16.f32
+{%f0,%f1,%f2,%f3},{%r,%r},{%r},{%f0,%f1,%f2,%f3};";
+        let llvm = llvm_for(&FLUSHED.replace("ret;", &format!("{mma}\nret;")), target);
+        assert!(llvm.contains("@llvm.fma.f32"));
+        assert!(llvm.contains(attr));
+        // One operation that can observe a subnormal keeps IEEE mode.
+        for observer in [
+            "add.f32 %f7,%f0,%f0;",
+            "min.f32 %f7,%f0,%f0;",
+            "setp.lt.f32 %q,%f0,%f1;",
+            "sqrt.rn.f32 %f7,%f0;",
+            "cvt.rpi.f32.f32 %f7,%f0;",
+            "cvt.rm.f16.f32 %h,%f0;",
+            "atom.global.add.f32 %f7,[%rd],%f0;",
+        ] {
+            let ptx = FLUSHED.replace("ret;", &format!("{observer}\nret;"));
+            let llvm = llvm_for(&ptx, target);
+            assert!(!llvm.contains(attr), "{observer}");
+            assert!(
+                llvm.contains("= call i1 @llvm.is.fpclass.f32"),
+                "{observer}"
+            );
+        }
+        // Halves and integers never become f32 subnormals.
+        let clean = "cvt.f32.f16 %f1,%h;\ncvt.rn.f32.s32 %f2,%r;\nneg.ftz.f32 %f2,%f2;
+setp.lt.ftz.f32 %q,%f1,%f2;\nmax.ftz.f32 %f0,%f1,%f2;\nst.global.f32 [%rd],%f0;";
+        let start = FLUSHED.find("cvt.f32.f16").unwrap();
+        let llvm = llvm_for(&format!("{}{clean}\nret;\n}}", &FLUSHED[..start]), target);
+        assert!(!llvm.contains(attr) && !llvm.contains("= call i1 @llvm.is.fpclass.f32"));
+        // The flush waits for the first reader of the bits, but loads keep theirs.
+        let count = |body: &str| {
+            let llvm = llvm_for(&format!("{}{body}\nret;\n}}", &FLUSHED[..start]), target);
+            assert!(llvm.contains(attr));
+            llvm.matches("= call float @llvm.canonicalize.f32").count()
+        };
+        let chain = "mul.ftz.f32 %f1,%f0,0f3F800000;\nmov.f32 %f2,%f1;\nadd.ftz.f32 %f3,%f2,%f1;";
+        assert_eq!(count(chain), 0);
+        assert_eq!(count(&format!("{chain}\nst.global.f32 [%rd],%f2;")), 1);
+        assert_eq!(
+            count(&format!(
+                "{chain}\nmov.b32 %r,%f1;\nst.global.b32 [%rd],%r;"
+            )),
+            1
+        );
+        assert_eq!(count(&format!("{chain}\nst.global.f32 [%rd],%f0;")), 0);
+        // One loaded definition makes every flushed one flush at once.
+        let both =
+            "ld.global.f32 %f1,[%rd];\n@%q mul.ftz.f32 %f1,%f0,%f0;\nst.global.f32 [%rd],%f1;";
+        assert_eq!(count(both), 1);
+        // A flushed value stays flushed, but not across a predicated write.
+        let clamp = |write: &str| {
+            FLUSHED.replace(
+                "ret;",
+                &format!("{write}\nmax.f32 %f7,%f3,0f00000000;\nret;"),
+            )
+        };
+        assert!(llvm_for(&clamp(""), target).contains(attr));
+        assert!(!llvm_for(&clamp("@%q mov.f32 %f3,%f0;"), target).contains(attr));
+    }
+
+    #[test]
+    fn llvm_accepts_the_kernel_flush_mode() {
+        let _llvm = crate::llvm_toolchain::read_external_llvm_env_lock();
+        if !crate::tier1_has_external_llvm() {
+            return;
+        }
+        // LLVM ignores unknown string attributes. Check the descriptor.
+        let target = IsaTarget::Gfx1030;
+        let mixed = FLUSHED.replace("ret;", "add.f32 %f7,%f0,%f0;\nret;");
+        for (ptx, denorm_mode_32) in [(FLUSHED, 0), (mixed.as_str(), 3)] {
+            let hsaco =
+                crate::llvm_toolchain::compile_llvm_ir_to_hsaco(&llvm_for(ptx, target), target)
+                    .unwrap();
+            let image = amda_elf::parse_hsaco(&hsaco).unwrap();
+            let rsrc1 = image.kernel_descriptors[0].compute_pgm_rsrc1;
+            assert_eq!((rsrc1 >> 16) & 3, denorm_mode_32);
+        }
+    }
+
     #[test]
     fn forced_native_math_keeps_the_legacy_sequence() {
         let target = IsaTarget::Gfx1030;

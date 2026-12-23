@@ -225,6 +225,45 @@ impl Emitter {
         self.emit_waitcnt_lgkm();
     }
 
+    fn emit_round(&mut self, mode: u8) {
+        let bits = u32::from(mode) * 5;
+        if self.isa.is_rdna() {
+            let base = if self.isa == IsaTarget::Gfx1030 {
+                0xbfa4_0000
+            } else {
+                0xbf91_0000
+            };
+            self.emit1(base | bits, format!("s_round_mode {bits}"));
+        } else {
+            self.emit2(
+                0xba00_1801,
+                bits,
+                format!("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 4), {bits}"),
+            );
+            self.emit1(0xbf80_0001, "s_nop 1".into());
+        }
+    }
+
+    fn emit_denorm_f32(&mut self, flush: bool) {
+        let mode = if flush { 0 } else { 3 };
+        if self.isa.is_rdna() {
+            let base = if self.isa == IsaTarget::Gfx1030 {
+                0xbfa5_0000
+            } else {
+                0xbf92_0000
+            };
+            // Leave FP16/64 in IEEE mode.
+            self.emit1(base | 12 | mode, format!("s_denorm_mode {}", 12 | mode));
+        } else {
+            self.emit2(
+                0xba00_0901,
+                mode,
+                format!("s_setreg_imm32_b32 hwreg(HW_REG_MODE, 4, 2), {mode}"),
+            );
+            self.emit1(0xbf80_0001, "s_nop 1".into());
+        }
+    }
+
     fn emit_s_endpgm(&mut self) {
         let w = if is_gfx11_plus(self.isa) {
             0xBFB0_0000
@@ -1287,6 +1326,12 @@ impl Emitter {
 }
 
 /// Compiles an entire [`IrModule`] directly to native AMDGPU machine code using Tier 0 (no LLVM).
+///
+/// Tier 0 retains approximate f32 division (reciprocal and multiply),
+/// reciprocal and square root even for explicit rounding or FTZ. Only
+/// supported f32 add/sub/mul/mad and integer-to-f32 conversions change
+/// MODE. Other modifiers use the original native instruction sequence.
+/// Use Tier 1 with external LLVM for precise results.
 pub fn compile_tier0_native(
     ir: &IrModule,
     target: IsaTarget,
@@ -1391,6 +1436,11 @@ fn emit_kernel_native(
 
     let vec4_pcs: std::collections::HashSet<u32> = kernel.vec4_global_pcs.iter().copied().collect();
     let mut scratch_q: Option<u8> = None;
+    // Spans follow instruction order. Avoid rescanning every division
+    // for every instruction in long unrolled math kernels.
+    let mut modes = kernel.llvm_spans.iter().filter_map(|s| {
+        crate::ir::floating::native_mode(s).map(|mode| (s.start_pc as usize, mode))
+    }).peekable();
     let mut inst_idx = 0usize;
     while inst_idx < kernel.insts.len() {
         if !vec4_pcs.is_empty()
@@ -1407,7 +1457,23 @@ fn emit_kernel_native(
             inst_idx += 4;
             continue;
         }
+        let (mode, ftz) = modes
+            .next_if(|(pc, _)| *pc == inst_idx)
+            .map(|(_, mode)| mode)
+            .unwrap_or_default();
+        if ftz {
+            e.emit_denorm_f32(true);
+        }
+        if mode != 0 {
+            e.emit_round(mode);
+        }
         emit_ir_inst(&mut e, kernel, alloc, inst_idx, &kernel.insts[inst_idx])?;
+        if mode != 0 {
+            e.emit_round(0);
+        }
+        if ftz {
+            e.emit_denorm_f32(false);
+        }
         inst_idx += 1;
     }
 

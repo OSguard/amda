@@ -355,6 +355,7 @@ impl ArtifactCache {
         buf.push(0);
         buf.push(tier.as_tag());
         buf.push(0);
+        buf.extend_from_slice(b"ptx-fp-mode-v3\0");
         let external = tier == CompileTier::Tier1Optimizing && tier1_has_external_llvm();
         if tier == CompileTier::Tier1Optimizing {
             buf.push(u8::from(external));
@@ -704,6 +705,8 @@ mod tests {
         expected_aot_gfx942.push(1u8);
         expected_aot_gfx942.push(0);
         let mut expected_ext_gfx942 = expected_aot_gfx942.clone();
+        let pos = expected_ext_gfx942.len() - 2;
+        expected_ext_gfx942.splice(pos..pos, b"ptx-fp-mode-v3\0".iter().copied());
         expected_aot_gfx942.extend_from_slice(src);
         expected_ext_gfx942.extend_from_slice(TIER1_PTX_CACHE_SALT);
         expected_ext_gfx942.extend_from_slice(b"ptx-cvt-bits-v3\0");

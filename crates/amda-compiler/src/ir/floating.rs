@@ -1,0 +1,646 @@
+//! Per-instruction PTX floating point controls. MODE is RNE on kernel entry.
+use super::*;
+
+pub(super) fn attach(inst: &PtxInstruction, start: usize, ctx: &mut LowerCtx<'_>, out: &[IrInst]) {
+    let has = |m: &str| inst.modifiers.iter().any(|v| v == m);
+    let precise = has("f32")
+        && matches!(inst.opcode.as_str(), "div" | "rcp" | "sqrt")
+        && (has("rn") || has("full"));
+    let propagate_nan = matches!(inst.opcode.as_str(), "min" | "max")
+        && (has("NaN") || has("nan"))
+        && (has("f16") || has("f32"));
+    if !precise
+        && !propagate_nan
+        && !inst
+            .modifiers
+            .iter()
+            .any(|m| matches!(m.as_str(), "rp" | "rm" | "rz" | "ftz"))
+    {
+        return;
+    }
+    let mode = if has("rp") {
+        1
+    } else if has("rm") {
+        2
+    } else if has("rz") {
+        3
+    } else {
+        0
+    };
+    let ftz = has("ftz");
+    if !matches!(
+        inst.opcode.as_str(),
+        "add"
+            | "sub"
+            | "mul"
+            | "mad"
+            | "fma"
+            | "div"
+            | "rcp"
+            | "sqrt"
+            | "rsqrt"
+            | "abs"
+            | "neg"
+            | "min"
+            | "max"
+            | "ex2"
+            | "lg2"
+            | "sin"
+            | "cos"
+            | "tanh"
+            | "set"
+            | "setp"
+            | "cvt"
+    ) {
+        return;
+    }
+    if !has("f32") && !has("f64") && !has("f16") {
+        return;
+    }
+    if inst.modifiers.iter().any(|m| m.ends_with("x2")) {
+        return;
+    }
+    let spans = &mut ctx.llvm_spans;
+    // An existing round/saturate span holds the original source, before
+    // any conversion to an intermediate type in the portable expansion.
+    if let Some(span) = spans.last_mut().filter(|s| s.start_pc as usize >= start) {
+        if let LlvmCustomOp::CvtRound {
+            dst,
+            src,
+            dst_ty,
+            src_ty,
+            round_int,
+            sat,
+            ..
+        } = &span.op
+        {
+            let op = IrOp::Cvt {
+                dst: *dst,
+                src: src.clone(),
+                dst_ty: *dst_ty,
+                src_ty: *src_ty,
+            };
+            span.op = LlvmCustomOp::Floating {
+                mode,
+                ftz,
+                precise,
+                propagate_nan,
+                op: Box::new(op),
+                round_int: *round_int,
+                sat: *sat,
+            };
+        }
+        return;
+    }
+    let Some((pc, i)) = out.iter().enumerate().skip(start).find(|(_, i)| {
+        if matches!(inst.opcode.as_str(), "set" | "setp") {
+            return matches!(
+                i.op,
+                IrOp::Setp {
+                    ty: IrType::F32 | IrType::F16,
+                    ..
+                }
+            );
+        }
+        matches!(
+            i.op,
+            IrOp::Bin { .. }
+                | IrOp::Mad { .. }
+                | IrOp::Cvt { .. }
+                | IrOp::Abs { .. }
+                | IrOp::Neg { .. }
+                | IrOp::UnaryMath { .. }
+                | IrOp::Setp { .. }
+        )
+    }) else {
+        return;
+    };
+    spans.push(LlvmSpan {
+        start_pc: pc as u32,
+        end_pc: pc as u32,
+        op: LlvmCustomOp::Floating {
+            mode,
+            ftz,
+            precise,
+            propagate_nan,
+            op: Box::new(i.op.clone()),
+            round_int: None,
+            sat: false,
+        },
+    });
+}
+
+pub(crate) fn native_mode(span: &LlvmSpan) -> Option<(u8, bool)> {
+    if let LlvmCustomOp::Floating {
+        mode,
+        ftz,
+        op,
+        sat: false,
+        ..
+    } = &span.op
+    {
+        if matches!(
+            **op,
+            IrOp::Bin {
+                ty: IrType::F32,
+                op: BinOp::Add | BinOp::Sub | BinOp::Mul,
+                ..
+            } | IrOp::Mad {
+                ty: IrType::F32,
+                ..
+            } | IrOp::Cvt {
+                dst_ty: IrType::F32,
+                src_ty: IrType::I32 | IrType::U32,
+                ..
+            }
+        ) {
+            return Some((*mode, *ftz));
+        }
+    }
+    None
+}
+
+// Unsupported modifiers are hints for Auto. Forced Tier 0 and the
+// no-LLVM fallback retain the original instruction, including approximate
+// div/rcp/sqrt and unflushed inputs for operations without a native mode.
+pub(crate) fn prefers_llvm(k: &IrKernel) -> bool {
+    k.llvm_spans
+        .iter()
+        .any(|s| matches!(s.op, LlvmCustomOp::Floating { .. }) && native_mode(s).is_none())
+}
+
+impl LlvmEmitter<'_> {
+    fn instruction(&mut self, rhs: String) -> String {
+        let r = self.next_tmp();
+        let _ = writeln!(self.out, "  {r} = {rhs}");
+        r
+    }
+
+    // Classify both signs of subnormal directly on AMDGPU. Avoid arithmetic
+    // comparisons that might themselves flush a denormal.
+    pub(super) fn flush(&mut self, v: &str, ty: IrType) -> String {
+        let (it, exp, sign) = match ty {
+            IrType::F32 => ("i32", 0x7f800000, -2147483648i64),
+            IrType::F16 => ("i16", 0x7c00, -32768),
+            IrType::Bf16 => ("i16", 0x7f80, -32768),
+            _ => return v.into(),
+        };
+        let ft = ty.llvm_ty();
+        let b = self.instruction(format!("bitcast {ft} {v} to {it}"));
+        let tiny = if ty == IrType::F32 {
+            self.instruction(format!("call i1 @llvm.is.fpclass.f32(float {v}, i32 144)"))
+        } else {
+            let e = self.instruction(format!("and {it} {b}, {exp}"));
+            self.instruction(format!("icmp eq {it} {e}, 0"))
+        };
+        let zero = self.instruction(format!("and {it} {b}, {sign}"));
+        let bits = self.instruction(format!("select i1 {tiny}, {it} {zero}, {it} {b}"));
+        self.instruction(format!("bitcast {it} {bits} to {ft}"))
+    }
+
+    // Keep both mode writes and their sole consumer in a single scheduling
+    // unit. LLVM cannot fold the operation under its default RNE assumptions.
+    fn directed(
+        &mut self,
+        mode: u8,
+        ty: IrType,
+        opcode: &str,
+        args: &[(IrType, String)],
+    ) -> String {
+        let set = |m: u8| {
+            if self.target.is_rdna() {
+                format!("s_round_mode {}", 5 * m)
+            } else {
+                format!(
+                    "s_setreg_imm32_b32 hwreg(HW_REG_MODE, 0, 4), {}\\0As_nop 1",
+                    5 * m
+                )
+            }
+        };
+        let mut operands = String::new();
+        let mut inputs = Vec::new();
+        for (i, (t, v)) in args.iter().enumerate() {
+            let neg = if opcode == "v_sub_f64" && i == 1 {
+                "-"
+            } else {
+                ""
+            };
+            let _ = write!(operands, ", {neg}${}", i + 1);
+            inputs.push(format!("{} {v}", t.llvm_ty()));
+        }
+        let opcode = if opcode == "v_sub_f64" {
+            "v_add_f64"
+        } else {
+            opcode
+        };
+        let asm = format!("{}\\0A{opcode} $0{operands}\\0A{}", set(mode), set(0));
+        self.instruction(format!(
+            "call {} asm sideeffect \"{asm}\", \"=v{}\"({})",
+            ty.llvm_ty(),
+            ",v".repeat(args.len()),
+            inputs.join(", ")
+        ))
+    }
+
+    // Split a 64-bit integer into two exactly representable operands:
+    // the directed double and subsequent directed float round the same way.
+    fn convert_directed(&mut self, m: u8, d: IrType, s: IrType, v: String) -> String {
+        use IrType::*;
+        if matches!(s, I64 | U64) {
+            let h = self.instruction(format!("lshr i64 {v}, 32"));
+            let hi = self.instruction(format!("trunc i64 {h} to i32"));
+            let lo = self.instruction(format!("trunc i64 {v} to i32"));
+            let a = self.emit_cvt(F64, if s == I64 { I32 } else { U32 }, &hi);
+            let b = self.emit_cvt(F64, U32, &lo);
+            let w = self.directed(
+                m,
+                F64,
+                "v_fma_f64",
+                &[(F64, a), (F64, "0x41F0000000000000".into()), (F64, b)],
+            );
+            return self.convert_directed(m, d, F64, w);
+        }
+        if d == F16 {
+            // Half VGPR syntax varies across targets. Correct an RNE
+            // candidate by one representable half using the original value.
+            let x = self.emit_cvt(F64, s, &v);
+            let r = self.emit_cvt(F16, F64, &x);
+            let y = self.emit_cvt(F64, F16, &r);
+            let bits = self.instruction(format!("bitcast half {r} to i16"));
+            let neg = self.instruction(format!("icmp slt i16 {bits}, 0"));
+            let up = self.instruction(format!("fcmp ogt double {x}, {y}"));
+            let down = self.instruction(format!("fcmp olt double {x}, {y}"));
+            let change = match m {
+                1 => up,
+                2 => down,
+                _ => self.instruction(format!("select i1 {neg}, i1 {up}, i1 {down}")),
+            };
+            let delta = match m {
+                1 => self.instruction(format!("select i1 {neg}, i16 -1, i16 1")),
+                2 => self.instruction(format!("select i1 {neg}, i16 1, i16 -1")),
+                _ => "-1".into(),
+            };
+            let adj = self.instruction(format!("add i16 {bits}, {delta}"));
+            let fixed = self.instruction(format!("select i1 {change}, i16 {adj}, i16 {bits}"));
+            return self.instruction(format!("bitcast i16 {fixed} to half"));
+        }
+        let op = match (d, s) {
+            (F32, I32) => "v_cvt_f32_i32",
+            (F32, U32) => "v_cvt_f32_u32",
+            (F32, F64) => "v_cvt_f32_f64",
+            _ => return self.emit_cvt(d, s, &v),
+        };
+        self.directed(m, d, op, &[(s, v)])
+    }
+
+    // Keep approximate instructions on the existing fast path. Without
+    // arcp/afn LLVM emits the AMDGPU divide and sqrt correction sequences.
+    pub(super) fn precise_f32(&mut self, op: &IrOp) {
+        use IrType::F32;
+        let (dst, expr) = match op {
+            IrOp::Bin {
+                dst,
+                op: BinOp::Div,
+                lhs,
+                rhs,
+                ..
+            } => {
+                let x = self.eval_operand(lhs, F32);
+                let y = self.eval_operand(rhs, F32);
+                (*dst, format!("fdiv float {x}, {y}"))
+            }
+            IrOp::UnaryMath {
+                dst,
+                op: unary,
+                src,
+                ..
+            } => {
+                let x = self.eval_operand(src, F32);
+                let expr = match unary {
+                    UnaryMathOp::Rcp => format!("fdiv float 1.0, {x}"),
+                    UnaryMathOp::Sqrt => {
+                        // Even sqrt(2^-149) is normal. Only the input needs FTZ.
+                        self.ftz = None;
+                        format!("call float @llvm.sqrt.f32(float {x})")
+                    }
+                    _ => return self.emit_op(op),
+                };
+                (*dst, expr)
+            }
+            _ => return self.emit_op(op),
+        };
+        let result = self.instruction(expr);
+        self.store_reg(dst, &result, F32);
+    }
+
+    pub(super) fn nan_min_max(&mut self, op: &IrOp) {
+        let IrOp::Bin {
+            dst,
+            ty,
+            op: bin,
+            lhs,
+            rhs,
+        } = op
+        else {
+            return self.emit_op(op);
+        };
+        let (it, nan) = match ty {
+            IrType::F16 => ("i16", 0x7fffu32),
+            IrType::F32 => ("i32", 0x7fffffff),
+            _ => return self.emit_op(op),
+        };
+        let t = ty.llvm_ty();
+        let a = self.eval_operand(lhs, *ty);
+        let b = self.eval_operand(rhs, *ty);
+        let (pred, tie) = if *bin == BinOp::Min {
+            ("olt", "or")
+        } else {
+            ("ogt", "and")
+        };
+        let unordered = self.instruction(format!("fcmp uno {t} {a}, {b}"));
+        let take_a = self.instruction(format!("fcmp {pred} {t} {a}, {b}"));
+        let equal = self.instruction(format!("fcmp oeq {t} {a}, {b}"));
+        let x = self.instruction(format!("bitcast {t} {a} to {it}"));
+        let y = self.instruction(format!("bitcast {t} {b} to {it}"));
+        // Equal numbers can differ in their zero sign. Min prefers -0.
+        let tied = self.instruction(format!("{tie} {it} {x}, {y}"));
+        let ordered = self.instruction(format!("select i1 {take_a}, {it} {x}, {it} {y}"));
+        let number = self.instruction(format!("select i1 {equal}, {it} {tied}, {it} {ordered}"));
+        let bits = self.instruction(format!("select i1 {unordered}, {it} {nan}, {it} {number}"));
+        let result = self.instruction(format!("bitcast {it} {bits} to {t}"));
+        self.store_reg(*dst, &result, *ty);
+    }
+
+    pub(super) fn floating(
+        &mut self,
+        mode: u8,
+        op: &IrOp,
+        round_int: Option<FloatRoundIntMode>,
+        sat: bool,
+    ) {
+        use IrType::*;
+        if let IrOp::Cvt {
+            dst,
+            src,
+            dst_ty,
+            src_ty,
+        } = op
+        {
+            if mode == 0 {
+                self.emit_custom_op(&LlvmCustomOp::CvtRound {
+                    dst: *dst,
+                    src: src.clone(),
+                    dst_ty: *dst_ty,
+                    src_ty: *src_ty,
+                    round_int,
+                    sat,
+                    satfinite: false,
+                });
+                return;
+            }
+            let v = self.eval_operand(src, *src_ty);
+            let mut r = self.convert_directed(mode, *dst_ty, *src_ty, v);
+            if sat {
+                let t = dst_ty.llvm_ty();
+                let pos = self.instruction(format!("fcmp ogt {t} {r}, 0.0"));
+                let low = self.instruction(format!("select i1 {pos}, {t} {r}, {t} 0.0"));
+                let big = self.instruction(format!("fcmp ogt {t} {low}, 1.0"));
+                r = self.instruction(format!("select i1 {big}, {t} 1.0, {t} {low}"));
+            }
+            self.store_reg(*dst, &r, *dst_ty);
+            return;
+        }
+        if mode == 0 {
+            self.emit_op(op);
+            return;
+        }
+        let (dst, ty, name, inputs) = match op {
+            IrOp::Bin {
+                dst,
+                ty,
+                op: bin,
+                lhs,
+                rhs,
+            } => {
+                let name = match bin {
+                    BinOp::Add => "add",
+                    BinOp::Sub => "sub",
+                    BinOp::Mul => "mul",
+                    BinOp::Div => "div",
+                    _ => return self.emit_op(op),
+                };
+                (*dst, *ty, name, vec![lhs, rhs])
+            }
+            IrOp::Mad { dst, ty, a, b, c } => (*dst, *ty, "fma", vec![a, b, c]),
+            IrOp::UnaryMath { dst, ty, op, src } => (
+                *dst,
+                *ty,
+                if *op == UnaryMathOp::Sqrt {
+                    "sqrt"
+                } else {
+                    "rcp"
+                },
+                vec![src],
+            ),
+            _ => return self.emit_op(op),
+        };
+        let args: Vec<_> = inputs
+            .into_iter()
+            .map(|a| (ty, self.eval_operand(a, ty)))
+            .collect();
+        let result = if matches!(name, "div" | "sqrt" | "rcp") {
+            // Binary32 operands have at most 24 significant bits. A binary64
+            // quotient or root has enough guard bits to preserve the side
+            // of every binary32 boundary, including underflow and overflow.
+            let a = self.emit_cvt(F64, ty, &args[0].1);
+            let (x, y) = match name {
+                "div" => (a, self.emit_cvt(F64, ty, &args[1].1)),
+                "rcp" => ("1.0".into(), a),
+                _ => (a, String::new()),
+            };
+            let q = if y.is_empty() {
+                self.instruction(format!("call double @llvm.sqrt.f64(double {x})"))
+            } else {
+                self.instruction(format!("fdiv double {x}, {y}"))
+            };
+            if ty == F64 {
+                self.correct_double(mode, &x, &y, &q)
+            } else {
+                self.convert_directed(mode, ty, F64, q)
+            }
+        } else {
+            let opcode = format!("v_{name}_f{}", ty.byte_size() * 8);
+            self.directed(mode, ty, &opcode, &args)
+        };
+        self.store_reg(dst, &result, ty);
+    }
+}
+
+impl LlvmEmitter<'_> {
+    // Compare |q|*|y| with |x| (y=q for sqrt) using one fused residual.
+    // Round the residual upward so even an inexact positive residual below
+    // the smallest subnormal is observable. Invalid products (0*inf) give
+    // unordered comparisons and leave the IEEE special result untouched.
+    fn correct_double(&mut self, mode: u8, x: &str, y: &str, q: &str) -> String {
+        let y = if y.is_empty() { q } else { y };
+        let bits = self.instruction(format!("bitcast double {q} to i64"));
+        let grow = match mode {
+            1 => self.instruction(format!("icmp sge i64 {bits}, 0")),
+            2 => self.instruction(format!("icmp slt i64 {bits}, 0")),
+            _ => "false".into(),
+        };
+        let a = self.instruction(format!("call double @llvm.fabs.f64(double {q})"));
+        let b = self.instruction(format!("call double @llvm.fabs.f64(double {y})"));
+        let c = self.instruction(format!("call double @llvm.fabs.f64(double {x})"));
+        let na = self.instruction(format!("fneg double {a}"));
+        let nc = self.instruction(format!("fneg double {c}"));
+        let aa = self.instruction(format!("select i1 {grow}, double {na}, double {a}"));
+        let cc = self.instruction(format!("select i1 {grow}, double {c}, double {nc}"));
+        let rem = self.directed(
+            1,
+            IrType::F64,
+            "v_fma_f64",
+            &[(IrType::F64, aa), (IrType::F64, b), (IrType::F64, cc)],
+        );
+        let change = self.instruction(format!("fcmp ogt double {rem}, 0.0"));
+        let step = self.instruction(format!("select i1 {grow}, i64 1, i64 -1"));
+        let next = self.instruction(format!("add i64 {bits}, {step}"));
+        let fixed = self.instruction(format!("select i1 {change}, i64 {next}, i64 {bits}"));
+        self.instruction(format!("bitcast i64 {fixed} to double"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{compile_tier0_native, parse_ptx, verify_encoded_machine_code};
+    const MIXED: &str = r#".version 8.0
+.target sm_80
+.address_size 64
+.entry mixed(.param .u64 p) {
+.reg .f32 %f<5>;
+.reg .u64 %rd;
+ld.param.u64 %rd,[p];
+ld.global.f32 %f0,[%rd];
+add.rm.ftz.f32 %f1,%f0,%f0;
+abs.ftz.f32 %f2,%f1;
+neg.ftz.f32 %f3,%f2;
+min.ftz.f32 %f3,%f3,%f1;
+add.rn.f32 %f4,%f3,%f0;
+st.global.f32 [%rd],%f4;
+ret;
+}"#;
+
+    #[test]
+    fn scoped_rounding_and_signed_zero() {
+        for target in [
+            IsaTarget::Gfx908,
+            IsaTarget::Gfx90a,
+            IsaTarget::Gfx942,
+            IsaTarget::Gfx1030,
+            IsaTarget::Gfx1100,
+            IsaTarget::Gfx1201,
+        ] {
+            let ir = lower_ptx_to_ir(&parse_ptx(MIXED).unwrap(), target).unwrap();
+            let ir = IrModule::from_bytes(&ir.to_bytes()).unwrap();
+            let llvm = emit_llvm_ir(&ir, target);
+            validate_llvm_ir(&llvm).unwrap();
+            assert!(llvm.contains("call i1 @llvm.is.fpclass.f32"));
+            assert!(llvm.contains("-2147483648"));
+            assert!(llvm.contains("fadd float"));
+            let asm = compile_tier0_native(&ir, target).unwrap();
+            let mode = if target.is_rdna() {
+                "s_round_mode"
+            } else {
+                "HW_REG_MODE, 0, 4"
+            };
+            assert_eq!(asm.full_disasm.matches(mode).count(), 2);
+            assert!(llvm.contains(mode));
+            verify_encoded_machine_code(&asm.combined_text, target).unwrap();
+            let plain = MIXED.replace(".ftz", "").replace(".rm", ".rn");
+            let ir = lower_ptx_to_ir(&parse_ptx(&plain).unwrap(), target).unwrap();
+            assert!(ir.kernels[0].llvm_spans.is_empty());
+            assert!(!emit_llvm_ir(&ir, target).contains(mode));
+            assert!(!compile_tier0_native(&ir, target)
+                .unwrap()
+                .full_disasm
+                .contains(mode));
+        }
+    }
+    #[test]
+    fn forced_native_math_keeps_the_legacy_sequence() {
+        let target = IsaTarget::Gfx1030;
+        let source = MIXED.replace(
+            "add.rm.ftz.f32 %f1,%f0,%f0;",
+            "div.rn.f32 %f1,%f0,%f0;\nrcp.rn.ftz.f32 %f1,%f1;\nsqrt.rn.f32 %f1,%f1;",
+        );
+        let control = source.replace(".rn", ".approx").replace(".ftz", "");
+        let ir = lower_ptx_to_ir(&parse_ptx(&control).unwrap(), target).unwrap();
+        let expected = compile_tier0_native(&ir, target).unwrap();
+        let artifact = crate::Compiler::with_cache_dir(None)
+            .compile_ptx_with_policy(&source, target, crate::TierPolicy::ForceTier0)
+            .unwrap();
+        assert_eq!(
+            artifact.native_asm.as_deref(),
+            Some(expected.full_disasm.as_str())
+        );
+        assert!(artifact.llvm_ir.is_none());
+    }
+
+    #[test]
+    fn directed_division_roots_and_conversions() {
+        let ptx = MIXED.replace(
+            "add.rm.ftz.f32 %f1,%f0,%f0;",
+            "
+.reg .u32 %r;
+.reg .b16 %h;
+div.rm.f32 %f1,%f0,%f0;
+rcp.rz.f32 %f1,%f1;
+sqrt.rp.f32 %f1,%f1;
+cvt.rp.f16.f32 %h,%f1;
+cvt.rmi.ftz.u32.f32 %r,%f0;
+cvt.rp.f32.u32 %f1,%r;",
+        );
+        let target = IsaTarget::Gfx1030;
+        let ir = lower_ptx_to_ir(&parse_ptx(&ptx).unwrap(), target).unwrap();
+        let llvm = emit_llvm_ir(&ir, target);
+        assert_eq!(llvm.matches("v_cvt_f32_f64").count(), 3);
+        assert!(llvm.contains("call float @llvm.floor.f32"));
+        assert!(llvm.contains("fcmp ogt double"));
+        assert!(llvm.contains("s_round_mode 5"));
+        assert!(llvm.contains("s_round_mode 15"));
+        compile_tier0_native(&ir, target).unwrap();
+    }
+    #[test]
+    fn exact_f32_and_nan_survive_serialization() {
+        let target = IsaTarget::Gfx1030;
+        let ptx = MIXED.replace(
+            "add.rm.ftz.f32 %f1,%f0,%f0;",
+            "
+.reg .b16 %h<2>;
+div.rn.f32 %f1,%f0,%f0;
+div.full.ftz.f32 %f1,%f1,%f0;
+div.rn.ftz.f32 %f1,%f1,%f0;
+rcp.rn.ftz.f32 %f1,%f1;
+sqrt.rn.ftz.f32 %f1,%f1;
+min.ftz.NaN.f16 %h0,%h0,%h1;
+max.ftz.NaN.f16 %h1,%h1,%h0;",
+        );
+        let ir = lower_ptx_to_ir(&parse_ptx(&ptx).unwrap(), target).unwrap();
+        let ir = IrModule::from_bytes(&ir.to_bytes()).unwrap();
+        let llvm = emit_llvm_ir(&ir, target);
+        validate_llvm_ir(&llvm).unwrap();
+        let llvm = llvm
+            .split_once("@mixed(")
+            .unwrap()
+            .1
+            .split_once('}')
+            .unwrap()
+            .0;
+        assert_eq!(llvm.matches(" = fdiv float ").count(), 4);
+        assert!(llvm.contains("call float @llvm.sqrt.f32"));
+        assert_eq!(llvm.matches("fcmp uno half").count(), 2);
+        assert!(llvm.contains("i16 32767"));
+        compile_tier0_native(&ir, target).unwrap();
+    }
+}

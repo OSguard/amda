@@ -941,6 +941,15 @@ impl FloatRoundIntMode {
 /// Direct LLVM intrinsic / vector-IR specialization attached to an instruction range `[start_pc..=end_pc]`.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum LlvmCustomOp {
+    Floating {
+        mode: u8,
+        ftz: bool,
+        precise: bool,
+        propagate_nan: bool,
+        op: Box<IrOp>,
+        round_int: Option<FloatRoundIntMode>,
+        sat: bool,
+    },
     Clz {
         dst: u32,
         src: IrOperand,
@@ -1755,8 +1764,34 @@ pub const LOCAL_TAG: u64 = 0xffff_ffff_0000_0000;
 /// falling into `AddressSpace::Global`.
 pub const LOCAL_APERTURE_MIN: u64 = 0xffff_fffe_0000_0000;
 
+pub(crate) mod floating;
+
 #[allow(clippy::too_many_arguments)]
 fn lower_instruction(
+    inst: &PtxInstruction,
+    ctx: &mut LowerCtx<'_>,
+    local_in_params: &HashMap<String, u32>,
+    local_ret_params: &HashMap<String, u32>,
+    callee_ret_label: Option<&str>,
+    out: &mut Vec<IrInst>,
+    inline_depth: usize,
+) -> Result<(), CompileError> {
+    let start = out.len();
+    lower_instruction_body(
+        inst,
+        ctx,
+        local_in_params,
+        local_ret_params,
+        callee_ret_label,
+        out,
+        inline_depth,
+    )?;
+    floating::attach(inst, start, ctx, out);
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn lower_instruction_body(
     inst: &PtxInstruction,
     ctx: &mut LowerCtx<'_>,
     local_in_params: &HashMap<String, u32>,
@@ -8630,6 +8665,7 @@ pub(crate) fn emit_llvm_ir_with_bf16(
     let _ = writeln!(out, "declare float @llvm.fma.f32(float, float, float) #1");
     let _ = writeln!(out, "declare double @llvm.fma.f64(double, double, double) #1");
     let _ = writeln!(out, "declare half @llvm.fabs.f16(half) #1");
+    let _ = writeln!(out, "declare i1 @llvm.is.fpclass.f32(float, i32 immarg) #1");
     let _ = writeln!(out, "declare float @llvm.fabs.f32(float) #1");
     let _ = writeln!(out, "declare double @llvm.fabs.f64(double) #1");
     let _ = writeln!(out, "declare float @llvm.sqrt.f32(float) #1");
@@ -8890,6 +8926,7 @@ struct LlvmEmitter<'a> {
     bf16_abi: Bf16OperandAbi,
     tmp_id: usize,
     bb_id: usize,
+    ftz: Option<IrType>,
     block_terminated: bool,
     current_pc: u32,
     used_no_fine_grained_md: bool,
@@ -8921,6 +8958,7 @@ impl<'a> LlvmEmitter<'a> {
             bf16_abi,
             tmp_id: 0,
             bb_id: 0,
+            ftz: None,
             block_terminated: false,
             current_pc: 0,
             used_no_fine_grained_md: false,
@@ -8983,6 +9021,13 @@ impl<'a> LlvmEmitter<'a> {
 
     fn store_reg(&mut self, reg: u32, val: &str, val_ty: IrType) {
         let dst_ty = self.reg_ty(reg);
+        let flushed;
+        let val = if self.ftz == Some(val_ty) {
+            flushed = self.flush(val, val_ty);
+            &flushed
+        } else {
+            val
+        };
         let coerced = self.coerce_val(val, val_ty, dst_ty);
         let align = dst_ty.byte_size().max(1);
         let slot = Self::reg_slot(reg);
@@ -9131,6 +9176,15 @@ impl<'a> LlvmEmitter<'a> {
     }
 
     fn eval_operand(&mut self, op: &IrOperand, expected_ty: IrType) -> String {
+        let v = self.eval_operand_raw(op, expected_ty);
+        if self.ftz == Some(expected_ty) {
+            self.flush(&v, expected_ty)
+        } else {
+            v
+        }
+    }
+
+    fn eval_operand_raw(&mut self, op: &IrOperand, expected_ty: IrType) -> String {
         match op {
             IrOperand::Reg(r) => {
                 let (v, ty) = self.load_reg(*r);
@@ -12032,6 +12086,33 @@ impl<'a> LlvmEmitter<'a> {
 
     fn emit_custom_op(&mut self, custom: &LlvmCustomOp) {
         match custom {
+            LlvmCustomOp::Floating {
+                mode,
+                ftz,
+                precise,
+                propagate_nan,
+                op,
+                round_int,
+                sat,
+            } => {
+                if *ftz {
+                    self.ftz = Some(match **op {
+                        IrOp::Bin { ty, .. }
+                        | IrOp::Mad { ty, .. }
+                        | IrOp::Neg { ty, .. }
+                        | IrOp::Abs { ty, .. } => ty,
+                        _ => IrType::F32,
+                    });
+                }
+                if *precise {
+                    self.precise_f32(op);
+                } else if *propagate_nan {
+                    self.nan_min_max(op);
+                } else {
+                    self.floating(*mode, op, *round_int, *sat);
+                }
+                self.ftz = None;
+            }
             LlvmCustomOp::Clz { dst, src, is_64 } => {
                 let ty = if *is_64 { IrType::U64 } else { IrType::U32 };
                 let lt = ty.llvm_ty();
@@ -12990,7 +13071,20 @@ fn emit_llvm_kernel_with_attr(
             let _ = write!(out, "{} %arg_{}", p.ty.llvm_ty(), p.name);
         }
     }
-    let _ = writeln!(out, ") #{attr_idx} {{");
+    // Keep IEEE denormals for both unmarked operations and intermediate
+    // values. PTX flushes only at the marked operation's boundaries.
+    if kernel
+        .llvm_spans
+        .iter()
+        .any(|s| matches!(s.op, LlvmCustomOp::Floating { ftz: true, .. }))
+    {
+        let _ = writeln!(
+            out,
+            ") #{attr_idx} \"denormal-fp-math-f32\"=\"ieee,ieee\" {{"
+        );
+    } else {
+        let _ = writeln!(out, ") #{attr_idx} {{");
+    }
     let _ = writeln!(out, "entry:");
     let _ = writeln!(
         out,
@@ -13871,6 +13965,21 @@ fn read_kernel(
 
 fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
     match op {
+        LlvmCustomOp::Floating {
+            mode,
+            ftz,
+            precise,
+            propagate_nan,
+            op,
+            round_int,
+            sat,
+        } => {
+            w.u8(11);
+            w.u8(*mode | (u8::from(*ftz) << 2) | (u8::from(*sat) << 3)
+                | (u8::from(*precise) << 4) | (u8::from(*propagate_nan) << 5));
+            w.u8(round_int.map_or(0, |m| m as u8));
+            write_op(w, op);
+        }
         LlvmCustomOp::Clz { dst, src, is_64 } => {
             w.u8(1);
             w.u32(*dst);
@@ -14006,6 +14115,22 @@ fn write_custom_op(w: &mut BinWriter, op: &LlvmCustomOp) {
 
 fn read_custom_op(r: &mut BinReader<'_>) -> Result<LlvmCustomOp, CompileError> {
     match r.u8()? {
+        11 => {
+            let flags = r.u8()?;
+            let round_int = match r.u8()? {
+                0 => None,
+                mode => Some(FloatRoundIntMode::from_tag(mode)?),
+            };
+            Ok(LlvmCustomOp::Floating {
+                mode: flags & 3,
+                ftz: flags & 4 != 0,
+                precise: flags & 16 != 0,
+                propagate_nan: flags & 32 != 0,
+                sat: flags & 8 != 0,
+                round_int,
+                op: Box::new(read_op(r)?),
+            })
+        }
         1 => Ok(LlvmCustomOp::Clz {
             dst: r.u32()?,
             src: read_operand(r)?,

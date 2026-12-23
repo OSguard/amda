@@ -43,6 +43,16 @@ R9700 GPUs (gfx1201, KFD). The default eight-rank configuration was
 compile-tested only. This example uses one process with `ncclCommInitAll`.
 Cross-process IPC needs a separate `ncclCommInitRank` test.
 
+### Quick conformance check
+
+Before a model run, or when reporting a problem, run the [conformance smoke test](../scripts/conformance/README.md). It takes a few seconds on one card and checks copies, events, graphs, shuffles, 64-bit integer PTX and scratch memory against CPU results:
+
+```bash
+python3 scripts/conformance/run.py --out results
+```
+
+Paste `results/report.md` into the issue or pull request.
+
 ## 2. Cloud testing on MI300X and MI325X (`gfx942`)
 
 For datacenter CDNA3 runs, spin up an MI300X (`gpu-mi300x1-192gb-devcloud` or `gpu-mi300x8-1536gb-devcloud`, `$1.99` / `$15.92/hr` on `api.devcloud.amd.com`) or MI325X (`gpu-mi325x1-256gb`, 256 GB HBM3E) Droplet (`gfx942`, Wave64, MFMA, FP8, 304 CUs, 8 XCCs). That lets you test AMDA back-to-back against Stock ROCm 10.2 on the exact same machine.

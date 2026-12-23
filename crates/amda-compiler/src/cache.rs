@@ -383,6 +383,7 @@ impl ArtifactCache {
         } else {
             buf.extend_from_slice(NATIVE_CACHE_SALT);
         }
+        buf.extend_from_slice(b"ptx-cvt-bits-v3\0");
         buf.extend_from_slice(source);
         sha256(&buf)
     }
@@ -705,6 +706,7 @@ mod tests {
         let mut expected_ext_gfx942 = expected_aot_gfx942.clone();
         expected_aot_gfx942.extend_from_slice(src);
         expected_ext_gfx942.extend_from_slice(TIER1_PTX_CACHE_SALT);
+        expected_ext_gfx942.extend_from_slice(b"ptx-cvt-bits-v3\0");
         expected_ext_gfx942.extend_from_slice(src);
 
         let aot_key =

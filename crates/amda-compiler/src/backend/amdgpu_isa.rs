@@ -1684,7 +1684,7 @@ fn emit_ir_inst(
     inst: &IrInst,
 ) -> Result<(), CompileError> {
     if matches!(inst.op, IrOp::Label(_)) {
-        return emit_ir_inst_body(e, kernel, alloc, inst);
+        return emit_ir_inst_body(e, kernel, alloc, inst_idx, inst);
     }
 
     // Flush outstanding VMEM and LGKM counters OUTSIDE any predicated skip/mask wrapper so a
@@ -1694,11 +1694,11 @@ fn emit_ir_inst(
     }
 
     if matches!(inst.op, IrOp::Branch(_)) {
-        return emit_ir_inst_body(e, kernel, alloc, inst);
+        return emit_ir_inst_body(e, kernel, alloc, inst_idx, inst);
     }
 
     let Some(pg) = inst.pred else {
-        return emit_ir_inst_body(e, kernel, alloc, inst);
+        return emit_ir_inst_body(e, kernel, alloc, inst_idx, inst);
     };
 
     e.emit_restore_vcc_from_pred(alloc, pg.reg);
@@ -1718,7 +1718,7 @@ fn emit_ir_inst(
             let op = if gfx11 { 0xBFA3_0000 } else { 0xBF86_0000 };
             e.emit_s_branch("s_cbranch_vccz", op, &skip_lbl);
         }
-        emit_ir_inst_body(e, kernel, alloc, inst)?;
+        emit_ir_inst_body(e, kernel, alloc, inst_idx, inst)?;
         e.emit_waitcnt_vm();
         e.emit_waitcnt_lgkm();
         e.record_label(&skip_lbl);
@@ -1738,7 +1738,7 @@ fn emit_ir_inst(
     e.emit_mask_exec(pg.negated);
     let execz_op = if gfx11 { 0xBFA5_0000 } else { 0xBF88_0000 };
     e.emit_s_branch("s_cbranch_execz", execz_op, &skip_lbl);
-    emit_ir_inst_body(e, kernel, alloc, inst)?;
+    emit_ir_inst_body(e, kernel, alloc, inst_idx, inst)?;
     e.emit_waitcnt_vm();
     e.emit_waitcnt_lgkm();
     e.record_label(&skip_lbl);
@@ -1751,6 +1751,7 @@ fn emit_ir_inst_body(
     e: &mut Emitter,
     kernel: &IrKernel,
     alloc: &KernelAllocation,
+    inst_idx: usize,
     inst: &IrInst,
 ) -> Result<(), CompileError> {
     match &inst.op {
@@ -1887,6 +1888,60 @@ fn emit_ir_inst_body(
             src,
         } => {
             e.emit_waitcnt_all();
+            use crate::ir::{FloatRoundIntMode as R, LlvmCustomOp};
+            if *src_ty == IrType::F32 && matches!(dst_ty, IrType::I32 | IrType::U32) {
+                let mode = kernel.llvm_spans.iter().find_map(|s| match s.op {
+                    LlvmCustomOp::CvtRound { round_int, .. } if s.end_pc == inst_idx as u32 => {
+                        round_int
+                    }
+                    _ => None,
+                });
+                let round = match mode {
+                    Some(R::Rpi) => Some((0, "v_ceil_f32")),
+                    Some(R::Rni) => Some((1, "v_rndne_f32")),
+                    Some(R::Rmi) => Some((2, "v_floor_f32")),
+                    _ => None,
+                };
+                if let Some((offset, name)) = round {
+                    let v = ensure_vgpr_with_scratch(
+                        e,
+                        alloc,
+                        kernel.wave_mode,
+                        src,
+                        SCRATCH_S0,
+                        SCRATCH_V0,
+                    );
+                    let base = if e.isa.is_rdna() { 0x22 } else { 0x1d };
+                    e.emit_vop1(
+                        base + offset,
+                        name,
+                        SCRATCH_V0,
+                        256 + u32::from(v),
+                        &format!("v{v}"),
+                    );
+                    let dst_reg = alloc.reg_map[*dst as usize];
+                    let vd = match dst_reg {
+                        PhysReg::Vgpr(v) => v,
+                        _ => SCRATCH_V0,
+                    };
+                    let (op, cvt) = if *dst_ty == IrType::I32 {
+                        (8, "v_cvt_i32_f32")
+                    } else {
+                        (7, "v_cvt_u32_f32")
+                    };
+                    e.emit_vop1(
+                        op,
+                        cvt,
+                        vd,
+                        256 + u32::from(SCRATCH_V0),
+                        &format!("v{SCRATCH_V0}"),
+                    );
+                    if let PhysReg::Sgpr(sd) = dst_reg {
+                        e.emit_v_readfirstlane_b32(sd, vd);
+                    }
+                    return Ok(());
+                }
+            }
             emit_cvt_op(e, alloc, kernel.wave_mode, *dst, *dst_ty, *src_ty, src);
         }
         IrOp::Neg { dst, ty, src } | IrOp::Abs { dst, ty, src } => {

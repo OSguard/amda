@@ -53,6 +53,7 @@ pub fn compute_aot_key(epoch: &str, target: IsaTarget, tier: CompileTier, source
             buf.extend_from_slice(b"gfx12-isa-v2\0");
         }
         buf.extend_from_slice(crate::cache::NATIVE_CACHE_SALT);
+        buf.extend_from_slice(b"ptx-cvt-bits-v3\0");
     }
     buf.extend_from_slice(source);
     sha256(&buf)

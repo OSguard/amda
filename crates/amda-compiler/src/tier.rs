@@ -343,6 +343,11 @@ fn kernel_requires_tier1(kernel: &IrKernel, target: IsaTarget) -> bool {
                     || (matches!(ty, IrType::U64 | IrType::I64)
                         && !matches!(op, BinOp::Add | BinOp::MulWide))
             }
+            // The fast encoder only extracts 32 bits. Prefer LLVM when
+            // available, but retain the legacy native fallback.
+            IrOp::Bfe { dst, .. } => {
+                kernel.reg_types[*dst as usize].byte_size() == 8 && crate::tier1_has_external_llvm()
+            }
             IrOp::Bfi { .. }
             | IrOp::Prmt { .. }
             | IrOp::WarpShuffle { .. }

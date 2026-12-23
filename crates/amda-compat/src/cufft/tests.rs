@@ -13,13 +13,30 @@ fn mock_plan_lifecycle() {
         UNSUPPORTED
     );
     assert_eq!(
-        cufftXtMakePlanMany(h, 1, &17, null(), 1, 17, 4, null(), 1, 17, 4, 2, &mut w, 4),
+        cufftXtMakePlanMany(
+            h,
+            1,
+            &8191,
+            null(),
+            1,
+            8191,
+            4,
+            null(),
+            1,
+            8191,
+            4,
+            2,
+            &mut w,
+            4
+        ),
         0
     );
     let mut estimate = 0;
-    assert_eq!(cufftEstimate1d(17, C2C, 2, &mut estimate), 0);
+    assert_eq!(cufftEstimate1d(8191, C2C, 2, &mut estimate), 0);
     assert_eq!(w, estimate);
-    assert_eq!(w, 64 * 2 * 2 * 8);
+    assert_eq!(w, 16384 * 2 * 2 * 8);
+    assert_eq!(cufftEstimate1d(17, C2C, 2, &mut estimate), 0);
+    assert_eq!(estimate, 0); // Bluestein fits in LDS
     assert_eq!(cufftMakePlan2d(h, 2, 2, C2C, &mut w), INVALID);
     assert_eq!(cufftExecC2C(h, 1, 2, -1), 13);
     assert_eq!(cufftSetStream(h, 3), 0);
@@ -159,7 +176,9 @@ mod cpu {
                 seed = (seed * 109 + 43) % 1501;
                 seed + 1
             }))
-            .chain([1024, 1536, 2048])
+            .chain([
+                343, 400, 441, 480, 512, 625, 729, 1000, 1021, 1024, 1536, 2048, 3000,
+            ])
         {
             let x = data(n);
             let y = dft(&x, 1, 1, n as i32);
@@ -180,6 +199,64 @@ mod cpu {
             check(&z, &y, 5e-7 * (n as f64).log2().max(1.));
         }
     }
+    // Compensated reference for individual bins of long transforms.
+    fn bin(x: &[Z], k: usize, sign: f64) -> Z {
+        let n = x.len();
+        let mut sum = [0.; 2];
+        let mut correction = [0.; 2];
+        for (j, &[a, b]) in x.iter().enumerate() {
+            let (s, c) = (sign * std::f64::consts::TAU * ((k * j) % n) as f64 / n as f64).sin_cos();
+            for (d, v) in [a * c - b * s, b * c + a * s].into_iter().enumerate() {
+                let y = v - correction[d];
+                let t = sum[d] + y;
+                correction[d] = (t - sum[d]) - y;
+                sum[d] = t;
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn split_bluestein_batches() {
+        // Cover rectangular and square factorizations. Distinct rows catch
+        // confusion between the padded workspace and external row pitches.
+        for n in [2053, 4099, 8209] {
+            for (kind, tol) in [(C2C, 5e-7), (Z2Z, 1e-15)] {
+                let spec = simple(&[n as i32], kind, 3).unwrap();
+                let original = data(3 * n);
+                for inverse in [false, true] {
+                    let passes = spec.passes(inverse, false);
+                    assert_eq!(passes.len(), 3);
+                    assert_eq!(passes[1].args[5], 12);
+                    let actual: Vec<Z> = if kind == C2C {
+                        let mut x = original
+                            .iter()
+                            .map(|&[a, b]| [a as f32, b as f32])
+                            .collect::<Vec<_>>();
+                        let ptr = x.as_mut_ptr() as usize;
+                        run(&spec, ptr, ptr, inverse);
+                        x.into_iter().map(|[a, b]| [a as f64, b as f64]).collect()
+                    } else {
+                        let mut x = original.clone();
+                        let ptr = x.as_mut_ptr() as usize;
+                        run(&spec, ptr, ptr, inverse);
+                        x
+                    };
+                    let sign = if inverse { 1. } else { -1. };
+                    let mut expected = Vec::new();
+                    let mut samples = Vec::new();
+                    for (src, dst) in original.chunks_exact(n).zip(actual.chunks_exact(n)) {
+                        for k in [0, 1, n / 3, n - 1] {
+                            samples.push(dst[k]);
+                            expected.push(bin(src, k, sign));
+                        }
+                    }
+                    check(&samples, &expected, tol * (n as f64).log2());
+                }
+            }
+        }
+    }
+
     #[test]
     fn large_and_prime() {
         for n in [8191, 65537, 1 << 16, 1 << 22] {
@@ -189,19 +266,7 @@ mod cpu {
             run(&s, ptr, ptr, false);
             let original = data(n);
             for k in [0, 1, n / 3, n - 1] {
-                let mut sum = [0.; 2];
-                let mut correction = [0.; 2];
-                for (j, &[a, b]) in original.iter().enumerate() {
-                    let (s, c) =
-                        (-std::f64::consts::TAU * ((k * j) % n) as f64 / n as f64).sin_cos();
-                    for (d, v) in [a * c - b * s, b * c + a * s].into_iter().enumerate() {
-                        let y = v - correction[d];
-                        let t = sum[d] + y;
-                        correction[d] = (t - sum[d]) - y;
-                        sum[d] = t;
-                    }
-                }
-                check(&[x[k]], &[sum], 1e-13);
+                check(&[x[k]], &[bin(&original, k, -1.)], 1e-13);
             }
             run(&s, ptr, ptr, true);
             for v in x.iter_mut().flatten() {
@@ -272,6 +337,207 @@ mod cpu {
                 .map(|i| output[b * 72 + 21 * (i / 5) + 3 * (i % 5)])
                 .collect::<Vec<_>>();
             check(&z, &dft(&x[b * 15..b * 15 + 15], 1, 3, 5), 4e-15);
+        }
+    }
+    #[test]
+    fn bundled_columns_and_ragged_tiles() {
+        for n in [3000, 4096, 8192, 10000, 19683, 44100, 262144, 1048576] {
+            let spec = simple(&[n as i32], Z2Z, 1).unwrap();
+            let original = data(n);
+            let mut x = original.clone();
+            let ptr = x.as_mut_ptr() as usize;
+            run(&spec, ptr, ptr, false);
+            for k in [1, n / 7, n - 1] {
+                let mut expected = [0.; 2];
+                for (j, &[re, im]) in original.iter().enumerate() {
+                    let (s, c) =
+                        (-std::f64::consts::TAU * ((j * k) % n) as f64 / n as f64).sin_cos();
+                    expected[0] += re * c - im * s;
+                    expected[1] += im * c + re * s;
+                }
+                check(&[x[k]], &[expected], 2e-12);
+            }
+            run(&spec, ptr, ptr, true);
+            for v in x.iter_mut().flatten() {
+                *v /= n as f64;
+            }
+            check(&x, &original, 1e-15 * (n as f64).log2());
+        }
+        for (a, b, n) in [
+            (1, 17, 19),
+            (1, 16, 24),
+            (3, 9, 20),
+            (1, 25, 32),
+            (3, 8, 16),
+            (1, 32, 8),
+            (1, 128, 16),
+            (1, 81, 9),
+            (1, 49, 14),
+        ] {
+            let x = data((a * b * n) as usize);
+            let mut y = x.clone();
+            let ptr = y.as_mut_ptr() as usize;
+            run(&simple(&[a, b, n], Z2Z, 1).unwrap(), ptr, ptr, false);
+            check(&y, &dft(&x, a, b, n), 1e-15 * ((a * b * n) as f64).log2());
+        }
+    }
+
+    #[test]
+    fn strided_real_against_dft() {
+        for n in [32i32, 54, 80, 250, 400, 512] {
+            let h = n / 2 + 1;
+            let forward = Spec::new(1, &n, &n, 2, 2 * n as i64, &h, 1, h as i64, D2Z, 3).unwrap();
+            let inverse = Spec::new(1, &n, &h, 2, 2 * h as i64, &n, 1, n as i64, Z2D, 3).unwrap();
+            let (n, h) = (n as usize, h as usize);
+            let input = data(3 * n);
+            let mut spectrum = vec![[0.; 2]; 3 * h];
+            run(
+                &forward,
+                input.as_ptr() as usize,
+                spectrum.as_mut_ptr() as usize,
+                false,
+            );
+            let mut padded = vec![[1., -1.]; 6 * h];
+            for row in 0..3 {
+                let x = input[row * n..(row + 1) * n]
+                    .iter()
+                    .map(|z| [z[0], 0.])
+                    .collect::<Vec<_>>();
+                let expected = dft(&x, 1, 1, n as i32);
+                check(
+                    &spectrum[row * h..(row + 1) * h],
+                    &expected[..h],
+                    1e-15 * (n as f64).log2(),
+                );
+                for k in 0..h {
+                    padded[2 * (row * h + k)] = expected[k];
+                }
+            }
+            let mut output = vec![0f64; 3 * n];
+            run(
+                &inverse,
+                padded.as_ptr() as usize,
+                output.as_mut_ptr() as usize,
+                true,
+            );
+            for (v, z) in output.iter().zip(input) {
+                assert!((v / n as f64 - z[0]).abs() < 2e-14);
+            }
+        }
+    }
+
+    #[test]
+    fn compact_real_batches() {
+        for n in [16i32, 32, 54, 80, 250, 400, 512, 2048, 4096, 8192] {
+            let h = n / 2 + 1;
+            let batch = 11;
+            let plan = |kind, i, o| {
+                Spec::new(1, &n, &i, 1, i as i64, &o, 1, o as i64, kind, batch).unwrap()
+            };
+            let forward = plan(D2Z, n, h);
+            let inverse = plan(Z2D, h, n);
+            let original = data((batch * n as i64 / 2) as usize);
+            let mut spectrum = vec![[0.; 2]; (batch * h as i64) as usize];
+            let mut result = original.clone();
+            let ptr = spectrum.as_mut_ptr() as usize;
+            run(&forward, original.as_ptr() as usize, ptr, false);
+            run(&inverse, ptr, result.as_mut_ptr() as usize, true);
+            for v in result.iter_mut().flatten() {
+                *v /= n as f64;
+            }
+            check(&result, &original, 1e-15 * (n as f64).log2());
+            let expected = spectrum.clone();
+            spectrum[..original.len()].copy_from_slice(&original);
+            run(&forward, ptr, ptr, false);
+            check(&spectrum, &expected, 0.);
+            run(&inverse, ptr, ptr, true);
+            for v in spectrum.iter_mut().flatten() {
+                *v /= n as f64;
+            }
+            check(
+                &spectrum[..original.len()],
+                &original,
+                1e-15 * (n as f64).log2(),
+            );
+        }
+    }
+
+    #[test]
+    fn dense_planes_and_columns() {
+        for (a, b, n, starts) in [
+            (1, 32, 128, 1),
+            (3, 64, 64, 2),
+            (1, 480, 640, 2),
+            (1, 128, 256, 2),
+        ] {
+            let plan = simple(&[a, b, n], C2C, 1).unwrap();
+            assert_eq!(plan.passes(false, false).len(), starts);
+            let len = (a * b * n) as usize;
+            let mut x = vec![[0f32; 2]; len];
+            // Off-origin impulse checks the order and sign of all axes.
+            let index = ((a - 1) * b * n + 3 * n + 5) as usize;
+            x[index] = [1., 0.];
+            let ptr = x.as_mut_ptr() as usize;
+            run(&plan, ptr, ptr, false);
+            let mut error = 0.;
+            for (i, &[re, im]) in x.iter().enumerate() {
+                let k = i as i32;
+                let phase =
+                    (k / (b * n)) * (a - 1) * b * n + (k / n % b) * 3 * a * n + (k % n) * 5 * a * b;
+                let (s, c) = (-std::f64::consts::TAU * phase as f64 / len as f64).sin_cos();
+                error += (re as f64 - c).powi(2) + (im as f64 - s).powi(2);
+            }
+            let tol = 5e-7 * (len as f64).log2();
+            assert!((error / len as f64).sqrt() < tol);
+            run(&plan, ptr, ptr, true);
+            x[index][0] -= len as f32;
+            let residual = x
+                .iter()
+                .flatten()
+                .map(|&v| (v as f64).powi(2))
+                .sum::<f64>()
+                .sqrt();
+            assert!(residual / (len as f64) < tol);
+        }
+    }
+
+    #[test]
+    fn single_precision_partial_blocks() {
+        for n in [
+            16, 64, 97, 243, 400, 480, 512, 625, 1000, 1021, 1024, 1536, 2048, 3000, 4096, 8192,
+            10000, 19683, 44100,
+        ] {
+            let plan = simple(&[n as i32], C2C, 13).unwrap();
+            let original = data(n * 13);
+            let mut x = original
+                .iter()
+                .map(|&[a, b]| [a as f32, b as f32])
+                .collect::<Vec<_>>();
+            let ptr = x.as_mut_ptr() as usize;
+            run(&plan, ptr, ptr, false);
+            run(&plan, ptr, ptr, true);
+            let y = x
+                .iter()
+                .map(|&[a, b]| [a as f64 / n as f64, b as f64 / n as f64])
+                .collect::<Vec<_>>();
+            check(&y, &original, 5e-7 * (n as f64).log2());
+        }
+    }
+}
+
+// Host simulation cannot detect PTX that merges shared and global
+// addresses. AMDA can lower the resulting access to LDS on both paths.
+#[test]
+fn explicit_load_and_store_address_spaces() {
+    for ptx in [include_str!("float.ptx"), include_str!("double.ptx")] {
+        for op in ptx
+            .split_whitespace()
+            .filter(|s| s.starts_with("st.") || s.starts_with("ld."))
+        {
+            assert!(
+                matches!(op.split('.').nth(1), Some("global" | "shared" | "param")),
+                "{op}"
+            );
         }
     }
 }

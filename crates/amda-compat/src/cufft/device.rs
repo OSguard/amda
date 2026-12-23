@@ -54,8 +54,8 @@ impl Driver {
         }
         Ok(ctx)
     }
-    fn kernels(&self, ctx: usize, bytes: u64) -> Result<[usize; 4]> {
-        type Cache = Mutex<HashMap<(usize, u64), [usize; 4]>>;
+    fn kernels(&self, ctx: usize, bytes: u64) -> Result<[usize; 6]> {
+        type Cache = Mutex<HashMap<(usize, u64), [usize; 6]>>;
         static CACHE: LazyLock<Cache> = LazyLock::new(Default::default);
         let mut cache = CACHE.lock().unwrap();
         if let Some(&ids) = cache.get(&(ctx, bytes)) {
@@ -67,15 +67,19 @@ impl Driver {
             concat!(include_str!("double.ptx"), "\0")
         };
         let mut module = 0;
-        let mut ids = [0; 4];
+        let mut ids = [0; 6];
         unsafe {
             if (self.load)(&mut module, ptx.as_ptr()) != 0 {
                 return Err(SETUP);
             }
-            for (id, name) in
-                ids.iter_mut()
-                    .zip([c"stock", c"map_fft", c"layout_fft", c"transpose_fft"])
-            {
+            for (id, name) in ids.iter_mut().zip([
+                c"stock",
+                c"map_fft",
+                c"layout_fft",
+                c"transpose_fft",
+                c"power_fft",
+                c"short_fft",
+            ]) {
                 if (self.lookup)(id, module, name.as_ptr()) != 0 {
                     (self.unload)(module);
                     return Err(SETUP);
@@ -90,7 +94,7 @@ impl Driver {
 pub(super) struct Gpu {
     driver: Driver,
     ctx: usize,
-    kernels: [usize; 4],
+    kernels: [usize; 6],
     tables: HashMap<Table, usize>,
 }
 impl Drop for Gpu {
@@ -196,7 +200,15 @@ impl Gpu {
                     pass.grid,
                     1,
                     1,
-                    128,
+                    if pass.op == 4 {
+                        pass.args[6] as u32 / 8
+                    } else if pass.op == 0 || pass.op == 5 {
+                        // Round the butterfly count up to 32 lanes, capped at 1024.
+                        let points = if pass.args[3].is_multiple_of(3) { 3 } else { 4 };
+                        (pass.args[6] as u32).div_ceil(32 * points).clamp(1, 32) * 32
+                    } else {
+                        128
+                    },
                     1,
                     1,
                     0,
@@ -205,11 +217,7 @@ impl Gpu {
                     0,
                 )
             };
-            if rc == 0 {
-                Ok(())
-            } else {
-                Err(EXEC)
-            }
+            if rc == 0 { Ok(()) } else { Err(EXEC) }
         });
         if owned && unsafe { (self.driver.release)(work, stream) } != 0 {
             return Err(EXEC);

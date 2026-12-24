@@ -52,6 +52,7 @@ pub fn warp_pack64_subwarp_lds_stride(kernel: &IrKernel) -> u32 {
 pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
     let max_wg = kernel.metadata.max_flat_workgroup_size;
     if target.native_wave_size() != 64
+        || crate::lds_spill::is_lds_spill_kernel(kernel)
         || kernel.shared_bytes > MAX_WARP_PACK64_SHARED_BYTES
         || (max_wg != 32 && max_wg < 64)
     {
@@ -83,6 +84,7 @@ pub fn is_wave64_warp_pack_eligible(kernel: &IrKernel, target: IsaTarget) -> boo
 /// should emit an `"amdgpu-flat-work-group-size"="1,256"` companion kernel (`__amda_wg256`).
 pub fn is_wg256_companion_eligible(kernel: &IrKernel, target: IsaTarget) -> bool {
     target.native_wave_size() == 64
+        && !crate::lds_spill::is_lds_spill_kernel(kernel)
         && kernel.metadata.max_flat_workgroup_size > 256
         && kernel.reg_types.len() >= 192
 }
@@ -8825,6 +8827,8 @@ struct LlvmEmitter<'a> {
     kernel: &'a IrKernel,
     target: IsaTarget,
     warp_pack64: bool,
+    /// Kernel keeps `.shared` data beyond the LDS limit in VRAM ([`crate::lds_spill`]).
+    lds_spill: bool,
     companion: CompanionMode,
     local_vec_n: Option<u32>,
     bf16_abi: Bf16OperandAbi,
@@ -8856,6 +8860,7 @@ impl<'a> LlvmEmitter<'a> {
             kernel,
             target,
             warp_pack64: companion == CompanionMode::WarpPack64,
+            lds_spill: crate::lds_spill::is_lds_spill_kernel(kernel),
             companion,
             local_vec_n,
             bf16_abi,
@@ -8886,6 +8891,14 @@ impl<'a> LlvmEmitter<'a> {
     fn next_bb(&mut self, prefix: &str) -> String {
         self.bb_id += 1;
         format!("{prefix}_{}", self.bb_id)
+    }
+
+    fn return_stmt(&self) -> &'static str {
+        if self.lds_spill {
+            crate::lds_spill::RETURN
+        } else {
+            "  ret void\n"
+        }
     }
 
     fn ensure_open_block(&mut self) {
@@ -10748,7 +10761,7 @@ impl<'a> LlvmEmitter<'a> {
                 self.emit_cvt_fp8x2_llvm(*op, *dst, a, b.as_ref());
             }
             IrOp::Return => {
-                let _ = writeln!(self.out, "  ret void");
+                self.out.push_str(self.return_stmt());
                 self.block_terminated = true;
             }
         }
@@ -11642,6 +11655,12 @@ impl<'a> LlvmEmitter<'a> {
             } else {
                 format!("@__amda_lds_{}{}", self.kernel.name, self.companion.suffix())
             };
+            if self.lds_spill {
+                let tmps = std::array::from_fn(|_| self.next_tmp());
+                let ptr = self.next_tmp();
+                crate::lds_spill::emit_addr(self.out, &lds_sym, &off32, &ptr, &tmps);
+                return (ptr, "ptr");
+            }
             let ptr = self.next_tmp();
             // Non-`inbounds` GEP preserves addrspace(3) provenance without assuming fixed bounds
             // when `.extern .shared` accesses follow static LDS or sit on a 0-byte symbol.
@@ -12834,6 +12853,7 @@ fn emit_llvm_kernel_with_attr(
     let warp_pack64 = companion == CompanionMode::WarpPack64;
     let suffix = companion.suffix();
     let subwarp_stride = warp_pack64_subwarp_lds_stride(kernel);
+    let lds_spill = crate::lds_spill::is_lds_spill_kernel(kernel);
     if subwarp_stride > 0 {
         if warp_pack64 {
             let _ = writeln!(
@@ -12841,6 +12861,13 @@ fn emit_llvm_kernel_with_attr(
                 "@__amda_lds_{}{WARP_PACK64_SUFFIX} = internal addrspace(3) global [{} x i8] undef, align 16",
                 kernel.name,
                 subwarp_stride * 2
+            );
+        } else if lds_spill {
+            let _ = writeln!(
+                out,
+                "@__amda_lds_{} = internal addrspace(3) global [{} x i8] undef, align 16",
+                kernel.name,
+                crate::lds_spill::LDS_SPILL_GROUP_BYTES
             );
         } else if kernel.shared_bytes == 0 {
             let _ = writeln!(
@@ -12873,7 +12900,13 @@ fn emit_llvm_kernel_with_attr(
         let _ = writeln!(out, "], align 16");
     }
 
-    let readonly_params = detect_readonly_global_ptr_params(kernel);
+    let mut readonly_params = detect_readonly_global_ptr_params(kernel);
+    if lds_spill {
+        // The slab is written by the claim and release code, which is not part of the IR.
+        if let Some(slab) = readonly_params.last_mut() {
+            *slab = false;
+        }
+    }
     let emitted_name = if suffix.is_empty() {
         kernel.name.clone()
     } else {
@@ -12987,9 +13020,15 @@ fn emit_llvm_kernel_with_attr(
         let _ = writeln!(out, "  store {lt} {z}, ptr addrspace(5) {slot}, align {align}");
     }
 
+    if lds_spill {
+        crate::lds_spill::emit_prologue(out, &format!("@__amda_lds_{}", kernel.name));
+    }
+
     // Conservative single-param global pointer provenance & barrier fence analysis.
     let ptr_origins = detect_single_param_global_origins(kernel);
-    let needs_workgroup_fence_on_barrier = kernel_needs_workgroup_fence_on_barrier(kernel);
+    // Spilled `.shared` data is VRAM, so a barrier has to order it like global memory.
+    let needs_workgroup_fence_on_barrier =
+        lds_spill || kernel_needs_workgroup_fence_on_barrier(kernel);
     let mut used_origin_params: Vec<u32> = Vec::new();
     for inst in &kernel.insts {
         let base_opt = match &inst.op {
@@ -13129,7 +13168,11 @@ fn emit_llvm_kernel_with_attr(
         }
     }
     if !emitter.block_terminated {
-        let _ = writeln!(emitter.out, "  ret void");
+        let ret = emitter.return_stmt();
+        emitter.out.push_str(ret);
+    }
+    if lds_spill {
+        crate::lds_spill::emit_epilogue(emitter.out);
     }
 
     let used_md = emitter.used_no_fine_grained_md;

@@ -6,6 +6,7 @@ pub mod error;
 pub mod graph;
 pub mod ipc;
 pub(crate) mod launch;
+pub(crate) mod lds_spill;
 pub mod memory;
 pub mod module;
 pub mod prefill;
@@ -24,6 +25,7 @@ pub use ipc::{
     close_ipc_mem_handle, export_ipc_mem_handle, open_ipc_mem_handle, AmdaIpcEventWireHandle,
     AmdaIpcMemWireHandle, IPC_HANDLE_BYTES,
 };
+pub use lds_spill::SpillLaunch;
 pub use memory::{
     align_up_alias, plan_activation_aliasing, ActivationAliasPlan, AliasStats,
     AliasedBufferPlacement, LivenessInterval, MemoryPool, MemoryStats, TransientAlloc,
@@ -7525,6 +7527,48 @@ mod tests {
             .expect_err("must reject > lds_bytes_per_cu");
         assert!(matches!(err, RuntimeError::InvalidArgument(_)));
         ctx.free(buf).expect("free");
+        ctx.unload_module(module).expect("unload");
+    }
+
+    #[test]
+    fn dynamic_shared_memory_beyond_lds_launches_the_spill_variant() {
+        if !amda_compiler::cache::tier1_has_external_llvm() {
+            return;
+        }
+        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx1030)));
+        let ctx = rt.create_context(0).expect("mock ctx");
+        let ptx = ".version 8.0\n.target sm_80\n.address_size 64\n\
+            .extern .shared .align 16 .b8 dyn[];\n\
+            .visible .entry uses_shared(.param .u64 p, .param .u32 n) {\n\
+            .reg .b32 %r<4>;\nmov.u32 %r1, dyn;\nst.shared.u32 [%r1], 7;\nret;\n}\n\
+            .visible .entry no_shared(.param .u64 p) { ret; }\n";
+        let module = ctx.load_module(ptx.as_bytes()).expect("load ptx");
+        let func = module.get_function("uses_shared").expect("func");
+        let plain = module.get_function("no_shared").expect("func");
+        assert_eq!(ctx.lds_spill_max_dynamic_bytes(&func), Some(99 * 1024));
+        assert_eq!(ctx.lds_spill_max_dynamic_bytes(&plain), None);
+
+        let mut ka = vec![0u8; func.metadata.kernarg_segment_size as usize];
+        ka[..8].copy_from_slice(&0x1234u64.to_le_bytes());
+        ka[8..12].copy_from_slice(&5u32.to_le_bytes());
+        assert!(ctx.lds_spill_launch(&func, 65_536, &ka).expect("fits").is_none());
+        assert!(ctx.lds_spill_launch(&func, 99 * 1024 + 1, &ka).expect("too large").is_none());
+        let a = ctx.lds_spill_launch(&func, 65_552, &ka).expect("spill").expect("variant");
+        let b = ctx.lds_spill_launch(&func, 99 * 1024, &ka).expect("spill").expect("variant");
+        assert!(Arc::ptr_eq(&a.func, &b.func), "compiled once");
+        assert_ne!(a.func.handle, func.handle);
+        assert_eq!(a.func.metadata.group_segment_fixed_size, 65_536);
+        assert_eq!(a.kernarg[..12], ka[..12]);
+        let slab = u64::from_le_bytes(a.kernarg[16..24].try_into().expect("8 bytes"));
+        assert_ne!(slab, 0);
+        assert_eq!(a.kernarg, b.kernarg, "one slab per context");
+
+        let args: [&[u8]; 2] = [&ka[..8], &ka[8..12]];
+        ctx.launch_kernel(&func, [4, 1, 1], [32, 1, 1], 69_632, None, &args)
+            .expect("spilled launch");
+        ctx.launch_kernel(&func, [4, 1, 1], [32, 1, 1], 128 * 1024, None, &args)
+            .expect_err("more than CUDA allows");
+        ctx.synchronize().expect("sync");
         ctx.unload_module(module).expect("unload");
     }
 

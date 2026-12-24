@@ -3083,14 +3083,12 @@ pub extern "C" fn cudaFuncSetAttribute(
             name,
             static_smem,
             lds_limit,
-            native_max_dyn_smem,
+            allowed_dyn_smem: allowed_max,
             ..
         } = match driver_func_info(hfunc) {
             Ok(info) => info,
             Err(rc) => return map_cu_result(rc),
         };
-        let hw_max_dyn = lds_limit.saturating_sub(static_smem as usize);
-        let allowed_max = native_max_dyn_smem.map_or(hw_max_dyn, |n| n.max(hw_max_dyn));
         match attr {
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize => {
                 if value < 0 || (value as usize) > allowed_max {

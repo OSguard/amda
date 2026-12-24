@@ -285,6 +285,7 @@ impl Runtime {
             elided_fattn_fixups: Mutex::new(HashSet::new()),
             direct_fixups: Default::default(),
             prefill: Default::default(),
+            lds_spill: Default::default(),
             fattn_table: Mutex::new(None),
             pending_fattn_combines: Mutex::new(HashMap::new()),
             userptr_mappings: Mutex::new(HashMap::new()),
@@ -423,6 +424,8 @@ pub struct Context {
     fattn_table: Mutex<Option<Option<Arc<FattnNativeTable>>>>,
     direct_fixups: Mutex<HashMap<QueueId, crate::prefill::UniformFixup>>,
     prefill: crate::prefill::Tables,
+    /// VRAM backing for launches with more shared memory than LDS.
+    pub(crate) lds_spill: Mutex<crate::lds_spill::LdsSpill>,
     /// Deferred split-KV `flash_attn_tile` launches `(queue_id, parts_ptr, meta_ptr)` waiting for `flash_attn_combine_results`.
     pending_fattn_combines: Mutex<HashMap<(QueueId, u64, u64), DecodedGgmlFattnLaunch>>,
     /// Active zero-copy `USERPTR` GPUVM mappings: `gpu_ptr -> (host_addr, size)`.
@@ -432,7 +435,7 @@ pub struct Context {
     /// Forces the legacy blocking launch path (`AMDA_SYNC_LAUNCH=1` or [`Context::set_sync_launch`]).
     sync_launch: AtomicBool,
     /// Tracks whether host uploads or code changes require a System-scope AQL acquire fence.
-    needs_sys_acquire: AtomicBool,
+    pub(crate) needs_sys_acquire: AtomicBool,
     /// Lazy ring of in-flight HSA completion signals for `AMDA_PROFILE=1` timestamp readout.
     profile_ring: Mutex<VecDeque<PendingProfileSample>>,
     /// Per-context profiler sink used in unit tests without mutating process env vars.
@@ -1720,6 +1723,9 @@ impl Context {
     pub fn unload_module(&self, module: LoadedModule) -> Result<(), RuntimeError> {
         self.flush_dirty_queues()?;
         let (lazy_handles, lazy_objs) = module.drain_lazy_resources();
+        self.unload_lds_spill(
+            module.kernels.values().map(|kf| kf.handle).chain(lazy_handles.iter().copied()),
+        );
         let promoted_objs: Vec<CodeObjectId> = {
             let mut pk = self.promoted_kernels.lock().expect("promoted kernels lock");
             let mut kt = self.kernel_tiers.lock().expect("kernel tiers lock");
@@ -2672,6 +2678,19 @@ impl Context {
         if was_warp_packed {
             self.warp_packed_launches.fetch_add(1, Ordering::Relaxed);
         }
+        let spill = if crate::module::effective_group_segment_size(
+            active_meta.group_segment_fixed_size,
+            shared_mem,
+        ) > self.device_info.features.lds_bytes_per_cu
+        {
+            self.lds_spill_launch(func, shared_mem, raw_kernarg_bytes)?
+        } else {
+            None
+        };
+        let (active_handle, active_meta, shared_mem, kernarg_bytes) = match &spill {
+            Some(s) => (s.func.handle, &s.func.metadata, 0, s.kernarg.as_slice()),
+            None => (active_handle, active_meta, shared_mem, kernarg_bytes),
+        };
         let setup_dims = if grid_dim[2] > 1 || block_dim[2] > 1 {
             3
         } else if grid_dim[1] > 1 || block_dim[1] > 1 {
@@ -3549,6 +3568,7 @@ impl Drop for Context {
             }
         }
         std::mem::take(&mut self.prefill).unload(self);
+        self.drop_lds_spill();
         if let Ok(mut ft) = self.fattn_table.lock() {
             if let Some(Some(table)) = ft.take() {
                 if let Ok(unique) = Arc::try_unwrap(table) {

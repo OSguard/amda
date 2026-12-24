@@ -891,7 +891,7 @@ macro_rules! fill_common_device_props {
         $out.computePreemptionSupported = 1;
         $out.canUseHostPointerForRegisteredMem = 1;
         $out.cooperativeLaunch = 0;
-        $out.sharedMemPerBlockOptin = $lds;
+        $out.sharedMemPerBlockOptin = crate::driver::shared_memory_optin_bytes(&$info);
         $out.pageableMemoryAccessUsesHostPageTables = c_int::from($info.features.unified_memory);
         $out.directManagedMemAccessFromHost = c_int::from($info.features.unified_memory);
         $out.maxBlocksPerMultiProcessor = 32;

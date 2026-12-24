@@ -64,6 +64,8 @@ use crate::types::{
 };
 use amda_compiler::error::CompileError;
 use amda_compiler::fatbin::{FATBIN_MAGIC, FATBIN_WRAPPER_MAGIC};
+use amda_compiler::lds_spill::{LDS_SPILL_GROUP_BYTES, LDS_SPILL_MAX_SHARED_BYTES};
+use amda_compiler::tier1_has_external_llvm;
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{DeviceInfo, HalError};
 use amda_runtime::{
@@ -321,6 +323,17 @@ pub(crate) fn direct_prefill_stream(
     };
     flush_deferred_stream(stream)?;
     Ok(Some(target))
+}
+
+/// Shared memory a block may opt in to. Programs such as PyTorch pick their kernels by this value,
+/// so it includes the part that [`amda_compiler::lds_spill`] keeps in VRAM.
+pub(crate) fn shared_memory_optin_bytes(info: &DeviceInfo) -> usize {
+    let lds = info.features.lds_bytes_per_cu;
+    if lds == LDS_SPILL_GROUP_BYTES && tier1_has_external_llvm() {
+        LDS_SPILL_MAX_SHARED_BYTES as usize
+    } else {
+        lds as usize
+    }
 }
 
 /// Kernel, dynamic shared size and kernargs to record in a graph. A launch that needs more shared
@@ -1478,7 +1491,9 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM => 1,
             CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH => 0,
             CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH => 0,
-            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => lds,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => {
+                shared_memory_optin_bytes(info) as c_int
+            }
             CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES => 0,
             CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED => 1,
             CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES => unified,

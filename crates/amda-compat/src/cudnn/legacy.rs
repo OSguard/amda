@@ -1,4 +1,4 @@
-//! State of the legacy descriptors used by the RNN entry points.
+//! State of the legacy descriptors shared by RNN and batch normalization.
 use super::*;
 
 #[derive(Clone)]

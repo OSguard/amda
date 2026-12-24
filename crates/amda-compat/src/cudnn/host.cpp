@@ -70,6 +70,34 @@ int main() {
         double expected=gates==3?0.125+v:0.5*std::tanh(0.25+v);
         assert(out==h && std::abs(h-expected)<1e-6);
     }
+    // Two channels, two batches of three pixels, channels last.
+    {
+        float a[]={1,2,3,5,2,9,4,1,8,7,6,3},g[]={1,-1,2,1,0,3,-2,1,1,2,3,-4};
+        float s[]={1.5f,2},b[]={1,-1},m[2],q[2],rm[]={1,1},rv[]={2,2},z[12],d[12],ds[2],db[2];
+        for(index1=0;index1<3;index1++)
+            batch_reduce(a,nullptr,m,q,rm,rv,0.25f,0,nullptr,nullptr,2,0,2,3,6,1,2,0,0,0);
+        for(index1=0;index1<3;index1++)
+            batch_reduce(a,g,m,q,nullptr,nullptr,0,0,ds,db,2,0,2,3,6,1,2,6,1,2);
+        for(index1=0;index1<13;index1++) {
+            batch_apply(a,nullptr,z,s,b,m,q,nullptr,-1,12,0,2,2,3,6,1,2,0,0,0,6,1,2);
+            batch_apply(a,g,d,s,db,m,q,ds,-1,12,0,2,2,3,6,1,2,6,1,2,6,1,2);
+        }
+        for(int c=0;c<2;c++) {
+            double e=0,w=0,sg=0,sx=0;
+            for(int i=c;i<12;i+=2) e+=a[i]/6;
+            for(int i=c;i<12;i+=2) w+=(a[i]-e)*(a[i]-e);
+            double r=1/std::sqrt(w/6);
+            assert(std::abs(m[c]-e)<1e-6 && std::abs(q[c]-r)<1e-6);
+            assert(std::abs(rm[c]-(.75+.25*e))<1e-6 && std::abs(rv[c]-(1.5+.05*w))<1e-5);
+            for(int i=c;i<12;i+=2) {sg+=g[i];sx+=g[i]*(a[i]-e)*r;}
+            assert(std::abs(db[c]-sg)<1e-5 && std::abs(ds[c]-sx)<1e-5);
+            for(int i=c;i<12;i+=2) {
+                double h=(a[i]-e)*r;
+                assert(std::abs(z[i]-(h*s[c]+b[c]))<1e-5);
+                assert(std::abs(d[i]-s[c]*r*(g[i]-sg/6-h*sx/6))<1e-5);
+            }
+        }
+    }
     for(int type:{2,9}){
         Half buf[2];
         store(buf,1,type,-1.5f);

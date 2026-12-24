@@ -196,3 +196,91 @@ ENTRY void copy_state(const void *src,void *dst,unsigned count,int type,int widt
     unsigned i=INDEX;
     if(i<count) store(dst,i/width*pitch+i%width,type,src?load(src,i,type):0.f);
 }
+
+// Batch normalization. One work-group reduces one channel, N batches of S pixels.
+// Without dy it writes the batch statistics, else the sums for the gradients.
+#ifdef HOST
+#define LANES 1u
+#define GROUP index1
+#define LANE 0u
+INLINE void total(float *) {}
+#else
+#define LANES 128u
+#define GROUP __nvvm_read_ptx_sreg_ctaid_x()
+#define LANE __nvvm_read_ptx_sreg_tid_x()
+__attribute__((shared)) static float partial[128][2];
+INLINE void total(float *v) {
+    unsigned i=LANE;
+    for(int j=0;j<2;j++) partial[i][j]=v[j];
+    asm volatile("bar.sync 0;":::"memory");
+    for(unsigned step=LANES/2;step;step/=2) {
+        if(i<step) for(int j=0;j<2;j++) partial[i][j]+=partial[i+step][j];
+        asm volatile("bar.sync 0;":::"memory");
+    }
+    for(int j=0;j<2;j++) v[j]=partial[0][j];
+    // The next reduction overwrites partial[0].
+    asm volatile("bar.sync 0;":::"memory");
+}
+#endif
+INLINE float inverse_root(float x) {
+#ifdef HOST
+    return 1.f/__builtin_sqrtf(x);
+#else
+    float y;
+    asm("sqrt.rn.f32 %0, %1;":"=f"(y):"f"(x));
+    return 1.f/y;
+#endif
+}
+ENTRY void batch_reduce(const void *x,const void *dy,float *mean,float *istd,
+    float *running_mean,float *running_var,float factor,float eps,float *dscale,float *dbias,
+    unsigned C,int type,unsigned N,unsigned S,int xn,int xc,int xs,int yn,int yc,int ys) {
+    unsigned c=GROUP,n=N*S;
+    if(c>=C) return;
+    float v[2]={0,0};
+    if(dy) {
+        for(unsigned i=LANE;i<n;i+=LANES) {
+            float g=load(dy,i/S*yn+c*yc+i%S*ys,type);
+            v[0]+=g;
+            v[1]+=g*(load(x,i/S*xn+c*xc+i%S*xs,type)-mean[c])*istd[c];
+        }
+        total(v);
+        if(LANE==0) {dbias[c]=v[0];dscale[c]=v[1];}
+        return;
+    }
+    for(unsigned i=LANE;i<n;i+=LANES) v[0]+=load(x,i/S*xn+c*xc+i%S*xs,type);
+    total(v);
+    float m=v[0]/n;
+    v[0]=v[1]=0;
+    for(unsigned i=LANE;i<n;i+=LANES) {
+        float d=load(x,i/S*xn+c*xc+i%S*xs,type)-m;
+        v[0]+=d*d;
+        v[1]+=d;
+    }
+    total(v);
+    if(LANE) return;
+    // The second pass also removes the rounding error of the first mean.
+    float square=v[0]-v[1]*v[1]/n;
+    m+=v[1]/n;
+    mean[c]=m;
+    istd[c]=inverse_root(square/n+eps);
+    if(running_mean) {
+        running_mean[c]+=factor*(m-running_mean[c]);
+        running_var[c]+=factor*(square/(n>1?n-1:1)-running_var[c]);
+    }
+}
+ENTRY void batch_apply(const void *x,const void *dy,void *out,const float *scale,const float *bias,
+    const float *mean,const float *istd,const float *dscale,float eps,unsigned count,int type,
+    unsigned N,unsigned C,unsigned S,int xn,int xc,int xs,int yn,int yc,int ys,
+    int on,int oc,int os) {
+    unsigned i=INDEX;
+    if(i>=count) return;
+    unsigned s=i%S,c=i/S%C,n=i/S/C;
+    float r=eps<0?istd[c]:inverse_root(istd[c]+eps);
+    float z=(load(x,n*xn+c*xc+s*xs,type)-mean[c])*r;
+    if(dy) {
+        // bias holds the sum of dy.
+        float k=1.f/(float(N)*S);
+        z=scale[c]*r*(load(dy,n*yn+c*yc+s*ys,type)-k*bias[c]-k*z*dscale[c]);
+    } else z=z*scale[c]+bias[c];
+    store(out,n*on+c*oc+s*os,type,z);
+}

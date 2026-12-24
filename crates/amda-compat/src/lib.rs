@@ -1,6 +1,6 @@
 //! Unified clean-room companion inference shims (`libamda_compat.so`):
 //! - `libcurand.so.10` (deterministic Philox-4x32-10 RNG)
-//! - `libcudnn.so.9` (backend convolution and RNN inference)
+//! - `libcudnn.so.9` (backend convolution, batch norm and RNN inference)
 //! - Audited ELF closure for `libcusparse.so.12`, `libcusparseLt.so.0`, `libcusolver.so.{11,12}`,
 //!   `libcufft.so.{11,12}`, `libnvJitLink.so.{12,13}`, `libcupti.so.{12,13}`, `libcufile.so.0`,
 //!   `libnvToolsExt.so.1`, and `libnvshmem_host.so.3` (`@NVSHMEM`).

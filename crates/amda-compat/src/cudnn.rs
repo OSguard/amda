@@ -169,9 +169,11 @@ mod backend;
 mod conv;
 mod device;
 mod legacy;
+mod norm;
 mod rnn;
 pub use backend::*;
 pub use legacy::*;
+pub use norm::*;
 pub use rnn::*;
 type Ptr = *mut c_void;
 type Result<T> = std::result::Result<T, c_int>;
@@ -296,9 +298,6 @@ macro_rules! cudnn_not_supported {
 }
 
 cudnn_not_supported!(
-    cudnnBatchNormalizationBackwardEx,
-    cudnnBatchNormalizationForwardInference,
-    cudnnBatchNormalizationForwardTrainingEx,
     cudnnCTCLoss,
     cudnnCTCLoss_v8,
     cudnnConvolutionBackwardData,
@@ -308,9 +307,6 @@ cudnn_not_supported!(
     cudnnFindConvolutionBackwardDataAlgorithmEx,
     cudnnFindConvolutionBackwardFilterAlgorithmEx,
     cudnnFindConvolutionForwardAlgorithmEx,
-    cudnnGetBatchNormalizationBackwardExWorkspaceSize,
-    cudnnGetBatchNormalizationForwardTrainingExWorkspaceSize,
-    cudnnGetBatchNormalizationTrainingExReserveSpaceSize,
     cudnnGetCTCLossWorkspaceSize,
     cudnnGetCTCLossWorkspaceSize_v8,
     cudnnGetConvolutionBackwardDataAlgorithm_v7,

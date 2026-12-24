@@ -15,6 +15,8 @@
 //!   the PTX ISA fragment layouts (`groupID = lane >> 2`, `threadID_in_group = lane & 3`): every
 //!   thread gathers the A row pairs and B column pairs it needs via `shfl.sync.idx` and
 //!   accumulates its four f32 outputs with FMAs.
+//! * `wmma.{load,store,mma}` (`m16n16k16`, `m16n16k8`) becomes memory accesses in the `mma.sync`
+//!   fragment layout and two `mma.sync` per `wmma.mma` (see `wmma`).
 
 use crate::error::CompileError;
 use crate::ptx::ast::{
@@ -22,6 +24,8 @@ use crate::ptx::ast::{
     PtxStatement, PtxType,
 };
 use std::collections::HashMap;
+
+mod wmma;
 
 /// Returns `true` if `inst` needs `sm_80` legalization.
 /// Supported unpredicated `mma.sync` shapes that lower directly to hardware `MFMA` / `WMMA`.
@@ -99,7 +103,7 @@ pub fn classify_hw_mma_sync(inst: &PtxInstruction) -> Option<HwMmaSyncShape> {
 fn needs_legalization(inst: &PtxInstruction) -> bool {
     match inst.opcode.as_str() {
         "cp" => inst.modifiers.first().is_some_and(|m| m == "async"),
-        "ldmatrix" | "mma" | "movmatrix" | "redux" => true,
+        "ldmatrix" | "mma" | "movmatrix" | "redux" | "wmma" => true,
         _ => false,
     }
 }
@@ -108,7 +112,7 @@ fn needs_legalization_with_options(inst: &PtxInstruction, keep_hw_mma_sync: bool
     needs_legalization(inst) && !(keep_hw_mma_sync && classify_hw_mma_sync(inst).is_some())
 }
 
-/// Returns `true` if any kernel or function in `module` uses `cp.async`, `ldmatrix`, or `mma`.
+/// Returns `true` if any kernel or function in `module` uses `cp.async`, `ldmatrix`, `mma`, or `wmma`.
 pub fn module_needs_sm80_legalization(module: &PtxModule) -> bool {
     module_needs_sm80_legalization_with_options(module, false)
 }
@@ -259,8 +263,9 @@ impl<'a> Builder<'a> {
                         "mma" => self.expand_mma(&inst)?,
                         "movmatrix" => self.expand_movmatrix(&inst)?,
                         "redux" => self.expand_redux(&inst)?,
+                        "wmma" => self.expand_wmma(&inst)?,
                         _ => unreachable!(
-                            "needs_legalization covers only cp/ldmatrix/mma/movmatrix/redux"
+                            "needs_legalization covers only cp/ldmatrix/mma/movmatrix/redux/wmma"
                         ),
                     }
                     self.pred = None;

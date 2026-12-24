@@ -13,6 +13,7 @@ use crate::mmq::ParsedGgmlMmqSymbol;
 use crate::q4_gemv::{GgmlMmQuantType, GgmlMmvqAbi, ParsedGgmlMmvqSymbol};
 use amda_elf::{KernelMetadata, ValueKind};
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 /// Parsed token inside an Itanium C++ template parameter list (`I...E`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -997,7 +998,36 @@ fn qtype_priority(qt: GgmlMmQuantType) -> u8 {
 }
 
 /// Computes the canonical structural [`IrSignature`] of `k` and `meta`.
+///
+/// Graph instantiation asks for it once per node, so the result is kept in the kernel.
 pub fn compute_ir_signature(k: &IrKernel, meta: &KernelMetadata) -> IrSignature {
+    let (cached_meta, sig) =
+        k.signature.0.get_or_init(|| Box::new((meta.clone(), analyze_ir_signature(k, meta)))).as_ref();
+    if cached_meta == meta {
+        sig.clone()
+    } else {
+        analyze_ir_signature(k, meta)
+    }
+}
+
+/// Memo of [`compute_ir_signature`]. It is not part of the kernel's value: clones, which may be
+/// edited, start empty.
+#[derive(Debug, Default)]
+pub(crate) struct SignatureCache(OnceLock<Box<(KernelMetadata, IrSignature)>>);
+
+impl Clone for SignatureCache {
+    fn clone(&self) -> Self {
+        Self::default()
+    }
+}
+
+impl PartialEq for SignatureCache {
+    fn eq(&self, _: &Self) -> bool {
+        true
+    }
+}
+
+fn analyze_ir_signature(k: &IrKernel, meta: &KernelMetadata) -> IrSignature {
     let (inst_is_live, param_roles) = compute_live_instructions_and_roles(k, meta);
     let live_param_count = param_roles.iter().filter(|r| r.is_live()).count();
     let dead_param_count = param_roles.len() - live_param_count;
@@ -2544,6 +2574,7 @@ mod tests {
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            signature: Default::default(),
         };
         let matched = fingerprint_ggml_rms_norm_f32("completely_renamed_norm_q8", &meta, Some(&k))
             .expect("IR structural match must succeed on renamed kernel");
@@ -2807,6 +2838,7 @@ mod tests {
             llvm_spans: Vec::new(),
             vec4_global_pcs: Vec::new(),
             atomic_modes: Vec::new(),
+            signature: Default::default(),
         }
     }
 

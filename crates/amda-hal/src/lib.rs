@@ -7,6 +7,8 @@ pub mod device;
 pub mod error;
 pub mod kfd;
 pub mod mock;
+#[cfg(any(target_os = "linux", test))]
+pub(crate) mod queue_map;
 pub mod sdma;
 
 pub use aql::{

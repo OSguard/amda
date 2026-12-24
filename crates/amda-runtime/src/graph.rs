@@ -11311,7 +11311,9 @@ fn decode_graph_fattn_tile_launch(
     if let Some(k) = ir_kernel {
         let roles = amda_compiler::ggml_fingerprint::classify_ir_param_roles(k, meta);
         let dead = amda_compiler::ggml_fingerprint::ParamRole::DeadIgnored;
-        if roles.get(6).is_some_and(|r| *r != dead)
+        // A read-only `kv_rows` pointer is decided by its value: the decoder below refuses non-null.
+        let read_ptr = amda_compiler::ggml_fingerprint::ParamRole::LiveGlobalReadPtr;
+        if roles.get(6).is_some_and(|r| *r != dead && *r != read_ptr)
             || roles.get(38).is_some_and(|r| *r != dead)
             || roles.get(39..).is_some_and(|tail| tail.iter().any(|r| *r != dead))
         {
@@ -18724,7 +18726,7 @@ mod tg128_q8_1_fusion_tests {
     }
 
     #[test]
-    fn graph_fattn_decoder_tolerates_dead_56b_structs_and_rejects_live_bias_or_kv_rows() {
+    fn graph_fattn_decoder_tolerates_dead_56b_structs_and_rejects_live_bias_or_non_null_kv_rows() {
         let build_fattn_ptx = |extra_body: &str| -> (KernelMetadata, IrKernel) {
             let ptx = format!(
                 ".version 8.0\n\
@@ -18830,6 +18832,9 @@ mod tg128_q8_1_fusion_tests {
             amda_compiler::fingerprint_ggml_fattn_tile(&meta6.name, &meta6, Some(&live6_ir))
                 .is_none()
         );
+        // A kernel known by its symbol is decided at launch: null `kv_rows` is native, non-null is not.
+        assert!(decode_graph_fattn_tile_launch(parsed, &meta6, Some(&live6_ir), &ka).is_some());
+        wr_u64(&mut ka, 6, 0x50_0000);
         assert!(decode_graph_fattn_tile_launch(parsed, &meta6, Some(&live6_ir), &ka).is_none());
     }
 }

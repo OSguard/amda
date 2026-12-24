@@ -228,6 +228,16 @@ struct kfd_ioctl_set_scratch_backing_va_args {
 	__u32 pad;
 };
 
+struct kfd_ioctl_set_memory_policy_args {
+	__u64 alternate_aperture_base;	/* to KFD */
+	__u64 alternate_aperture_size;	/* to KFD */
+
+	__u32 gpu_id;			/* to KFD */
+	__u32 default_policy;		/* to KFD */
+	__u32 alternate_policy;		/* to KFD */
+	__u32 pad;
+};
+
 struct kfd_ioctl_acquire_vm_args {
 	__u32 drm_fd;	/* to KFD */
 	__u32 gpu_id;	/* to KFD */

@@ -380,6 +380,21 @@ pub struct KfdIoctlSetScratchBackingVaArgs {
     pub pad: u32,
 }
 
+/// `kfd_ioctl_set_memory_policy_args` (32 bytes)
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct KfdIoctlSetMemoryPolicyArgs {
+    pub alternate_aperture_base: u64,
+    pub alternate_aperture_size: u64,
+    pub gpu_id: u32,
+    pub default_policy: u32,
+    pub alternate_policy: u32,
+    pub misc_process_flag: u32,
+}
+
+pub const KFD_IOC_CACHE_POLICY_COHERENT: u32 = 0;
+pub const KFD_IOC_CACHE_POLICY_NONCOHERENT: u32 = 1;
+
 /// `kfd_process_device_apertures` (56 bytes)
 #[derive(Debug, Clone, Copy, Default)]
 #[repr(C)]
@@ -553,6 +568,7 @@ const _: () = assert!(size_of::<KfdIoctlSetScratchBackingVaArgs>() == 16);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, va_addr) == 0);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, gpu_id) == 8);
 const _: () = assert!(core::mem::offset_of!(KfdIoctlSetScratchBackingVaArgs, pad) == 12);
+const _: () = assert!(size_of::<KfdIoctlSetMemoryPolicyArgs>() == 32);
 const _: () = assert!(size_of::<KfdProcessDeviceApertures>() == 56);
 const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, lds_base) == 0);
 const _: () = assert!(core::mem::offset_of!(KfdProcessDeviceApertures, lds_limit) == 8);
@@ -616,6 +632,8 @@ pub const AMDKFD_IOC_SET_EVENT: u32 = iow::<KfdIoctlSetEventArgs>(KFD_IOCTL_BASE
 pub const AMDKFD_IOC_WAIT_EVENTS: u32 = iowr::<KfdIoctlWaitEventsArgs>(KFD_IOCTL_BASE, 0x0C);
 pub const AMDKFD_IOC_SET_SCRATCH_BACKING_VA: u32 =
     iowr::<KfdIoctlSetScratchBackingVaArgs>(KFD_IOCTL_BASE, 0x11);
+pub const AMDKFD_IOC_SET_MEMORY_POLICY: u32 =
+    iow::<KfdIoctlSetMemoryPolicyArgs>(KFD_IOCTL_BASE, 0x04);
 pub const AMDKFD_IOC_GET_PROCESS_APERTURES_NEW: u32 =
     iowr::<KfdIoctlGetProcessAperturesNewArgs>(KFD_IOCTL_BASE, 0x14);
 pub const AMDKFD_IOC_ACQUIRE_VM: u32 = iow::<KfdIoctlAcquireVmArgs>(KFD_IOCTL_BASE, 0x15);
@@ -2617,6 +2635,31 @@ pub mod linux {
                             .insert(props.gpu_id, pfd.drm_fd);
                         owns_drm_fd = false;
                     }
+                }
+
+                // Current kernels program SH_MEM_CONFIG and SH_MEM_BASES of the process only here.
+                // Without it the LDS aperture sits at address 0, so flat accesses to LDS fault, and
+                // misaligned accesses are not allowed. Same arguments as ROCr. Kernels that set the
+                // registers on their own accept the call as well, so its result does not matter.
+                let policy = KfdIoctlSetMemoryPolicyArgs {
+                    gpu_id: props.gpu_id,
+                    default_policy: KFD_IOC_CACHE_POLICY_NONCOHERENT,
+                    alternate_policy: KFD_IOC_CACHE_POLICY_COHERENT,
+                    ..Default::default()
+                };
+                let policy_rc = unsafe {
+                    ioctl(
+                        fd,
+                        c_ulong::from(AMDKFD_IOC_SET_MEMORY_POLICY),
+                        &policy as *const KfdIoctlSetMemoryPolicyArgs as *mut c_void,
+                    )
+                };
+                if policy_rc < 0 && std::env::var("AMDA_TRACE_KFD_VA").as_deref() == Ok("1") {
+                    eprintln!(
+                        "amda: gpu_id={} SET_MEMORY_POLICY failed ({})",
+                        props.gpu_id,
+                        std::io::Error::last_os_error()
+                    );
                 }
 
                 let (q_sizes, per_xcc_cwsr_size) = compute_kfd_queue_sizes_from_props(props);

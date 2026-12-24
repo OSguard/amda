@@ -9,6 +9,7 @@
 
 use amda_hal::kfd::{
     KfdAbiVersion, KfdEventData, KfdIoctlAcquireVmArgs, KfdIoctlAllocMemoryOfGpuArgs,
+    KfdIoctlSetMemoryPolicyArgs, AMDKFD_IOC_SET_MEMORY_POLICY,
     KfdIoctlCreateEventArgs, KfdIoctlCreateQueueArgs, KfdIoctlCreateQueueArgsLegacy,
     KfdIoctlDestroyEventArgs, KfdIoctlDestroyQueueArgs, KfdIoctlExportDmabufArgs,
     KfdIoctlFreeMemoryOfGpuArgs, KfdIoctlGetProcessAperturesNewArgs, KfdIoctlGetVersionArgs,
@@ -228,6 +229,12 @@ int main(void) {{
     EMIT_OFF("get_process_apertures_new", struct kfd_ioctl_get_process_apertures_new_args, num_of_nodes);
     EMIT_OFF("get_process_apertures_new", struct kfd_ioctl_get_process_apertures_new_args, pad);
 
+    EMIT_SIZE("set_memory_policy", struct kfd_ioctl_set_memory_policy_args);
+    EMIT_OFF("set_memory_policy", struct kfd_ioctl_set_memory_policy_args, alternate_aperture_base);
+    EMIT_OFF("set_memory_policy", struct kfd_ioctl_set_memory_policy_args, alternate_aperture_size);
+    EMIT_OFF("set_memory_policy", struct kfd_ioctl_set_memory_policy_args, gpu_id);
+    EMIT_OFF("set_memory_policy", struct kfd_ioctl_set_memory_policy_args, default_policy);
+    EMIT_OFF("set_memory_policy", struct kfd_ioctl_set_memory_policy_args, alternate_policy);
     EMIT_SIZE("acquire_vm", struct kfd_ioctl_acquire_vm_args);
     EMIT_OFF("acquire_vm", struct kfd_ioctl_acquire_vm_args, drm_fd);
     EMIT_OFF("acquire_vm", struct kfd_ioctl_acquire_vm_args, gpu_id);
@@ -281,6 +288,7 @@ int main(void) {{
     EMIT_U64("AMDKFD_IOC_WAIT_EVENTS", (uint32_t)AMDKFD_IOC_WAIT_EVENTS);
     EMIT_U64("AMDKFD_IOC_SET_SCRATCH_BACKING_VA", (uint32_t)AMDKFD_IOC_SET_SCRATCH_BACKING_VA);
     EMIT_U64("AMDKFD_IOC_GET_PROCESS_APERTURES_NEW", (uint32_t)AMDKFD_IOC_GET_PROCESS_APERTURES_NEW);
+    EMIT_U64("AMDKFD_IOC_SET_MEMORY_POLICY", (uint32_t)AMDKFD_IOC_SET_MEMORY_POLICY);
     EMIT_U64("AMDKFD_IOC_ACQUIRE_VM", (uint32_t)AMDKFD_IOC_ACQUIRE_VM);
     EMIT_U64("AMDKFD_IOC_ALLOC_MEMORY_OF_GPU", (uint32_t)AMDKFD_IOC_ALLOC_MEMORY_OF_GPU);
     EMIT_U64("AMDKFD_IOC_FREE_MEMORY_OF_GPU", (uint32_t)AMDKFD_IOC_FREE_MEMORY_OF_GPU);
@@ -886,6 +894,42 @@ fn verify_multi_lts_kfd_uapi_layouts_and_ioctl_commands() {
             offset_of!(KfdIoctlGetProcessAperturesNewArgs, pad) as u64,
         );
 
+        expect_val(
+            &c,
+            k,
+            "sizeof.set_memory_policy",
+            size_of::<KfdIoctlSetMemoryPolicyArgs>() as u64,
+        );
+        expect_val(
+            &c,
+            k,
+            "offsetof.set_memory_policy.alternate_aperture_base",
+            offset_of!(KfdIoctlSetMemoryPolicyArgs, alternate_aperture_base) as u64,
+        );
+        expect_val(
+            &c,
+            k,
+            "offsetof.set_memory_policy.alternate_aperture_size",
+            offset_of!(KfdIoctlSetMemoryPolicyArgs, alternate_aperture_size) as u64,
+        );
+        expect_val(
+            &c,
+            k,
+            "offsetof.set_memory_policy.gpu_id",
+            offset_of!(KfdIoctlSetMemoryPolicyArgs, gpu_id) as u64,
+        );
+        expect_val(
+            &c,
+            k,
+            "offsetof.set_memory_policy.default_policy",
+            offset_of!(KfdIoctlSetMemoryPolicyArgs, default_policy) as u64,
+        );
+        expect_val(
+            &c,
+            k,
+            "offsetof.set_memory_policy.alternate_policy",
+            offset_of!(KfdIoctlSetMemoryPolicyArgs, alternate_policy) as u64,
+        );
         expect_val(&c, k, "sizeof.acquire_vm", size_of::<KfdIoctlAcquireVmArgs>() as u64);
         expect_val(
             &c,
@@ -1069,6 +1113,12 @@ fn verify_multi_lts_kfd_uapi_layouts_and_ioctl_commands() {
             k,
             "AMDKFD_IOC_GET_PROCESS_APERTURES_NEW",
             AMDKFD_IOC_GET_PROCESS_APERTURES_NEW as u64,
+        );
+        expect_val(
+            &c,
+            k,
+            "AMDKFD_IOC_SET_MEMORY_POLICY",
+            AMDKFD_IOC_SET_MEMORY_POLICY as u64,
         );
         expect_val(&c, k, "AMDKFD_IOC_ACQUIRE_VM", AMDKFD_IOC_ACQUIRE_VM as u64);
         expect_val(

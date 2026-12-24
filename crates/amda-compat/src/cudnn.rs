@@ -12,7 +12,7 @@ pub const CUDNN_STATUS_BAD_PARAM: c_int = 2000;
 pub const CUDNN_STATUS_NOT_SUPPORTED: c_int = 3000;
 
 static NEXT_DESC: AtomicUsize = AtomicUsize::new(0xB100);
-static DESCRIPTORS: OnceLock<Mutex<HashMap<usize, c_int>>> = OnceLock::new();
+static DESCRIPTORS: OnceLock<Mutex<HashMap<usize, (c_int, legacy::State)>>> = OnceLock::new();
 
 #[derive(Clone, Copy)]
 struct HandleStream(*mut c_void);
@@ -24,7 +24,7 @@ fn handles() -> &'static Mutex<HashMap<usize, HandleStream>> {
     HANDLE_STREAMS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn descriptors() -> &'static Mutex<HashMap<usize, c_int>> {
+fn descriptors() -> &'static Mutex<HashMap<usize, (c_int, legacy::State)>> {
     DESCRIPTORS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -147,7 +147,7 @@ fn create_desc(out: *mut *mut c_void, tag: c_int) -> c_int {
     descriptors()
         .lock()
         .expect("cudnn desc lock")
-        .insert(id, tag);
+        .insert(id, (tag, legacy::State::Empty));
     unsafe {
         *out = id as *mut c_void;
     }
@@ -160,7 +160,7 @@ fn destroy_desc(desc: *mut c_void, tag: c_int) -> c_int {
     }
     let mut map = descriptors().lock().unwrap();
     status(check(
-        map.get(&(desc as usize)).is_some_and(|&v| v == tag)
+        map.get(&(desc as usize)).is_some_and(|v| v.0 == tag)
             && map.remove(&(desc as usize)).is_some(),
     ))
 }
@@ -168,7 +168,11 @@ fn destroy_desc(desc: *mut c_void, tag: c_int) -> c_int {
 mod backend;
 mod conv;
 mod device;
+mod legacy;
+mod rnn;
 pub use backend::*;
+pub use legacy::*;
+pub use rnn::*;
 type Ptr = *mut c_void;
 type Result<T> = std::result::Result<T, c_int>;
 const BAD: i32 = CUDNN_STATUS_BAD_PARAM;
@@ -301,7 +305,6 @@ cudnn_not_supported!(
     cudnnConvolutionBackwardFilter,
     cudnnConvolutionBiasActivationForward,
     cudnnConvolutionForward,
-    cudnnDropoutGetStatesSize,
     cudnnFindConvolutionBackwardDataAlgorithmEx,
     cudnnFindConvolutionBackwardFilterAlgorithmEx,
     cudnnFindConvolutionForwardAlgorithmEx,
@@ -317,28 +320,18 @@ cudnn_not_supported!(
     cudnnGetConvolutionForwardAlgorithm_v7,
     cudnnGetConvolutionForwardWorkspaceSize,
     cudnnGetFilterNdDescriptor,
-    cudnnGetRNNTempSpaceSizes,
-    cudnnGetRNNWeightParams,
-    cudnnGetRNNWeightSpaceSize,
-    cudnnGetTensorNdDescriptor,
     cudnnPoolingForward,
     cudnnRNNBackwardData_v8,
     cudnnRNNBackwardWeights_v8,
-    cudnnRNNForward,
-    cudnnRestoreDropoutDescriptor,
     cudnnSetActivationDescriptor,
     cudnnSetCTCLossDescriptorEx,
     cudnnSetCTCLossDescriptor_v9,
     cudnnSetConvolutionGroupCount,
     cudnnSetConvolutionMathType,
     cudnnSetConvolutionNdDescriptor,
-    cudnnSetDropoutDescriptor,
     cudnnSetFilterNdDescriptor,
     cudnnSetPooling2dDescriptor,
-    cudnnSetRNNDataDescriptor,
-    cudnnSetRNNDescriptor_v8,
     cudnnSetSpatialTransformerNdDescriptor,
-    cudnnSetTensorNdDescriptor,
     cudnnSpatialTfGridGeneratorBackward,
     cudnnSpatialTfGridGeneratorForward,
     cudnnSpatialTfSamplerBackward,

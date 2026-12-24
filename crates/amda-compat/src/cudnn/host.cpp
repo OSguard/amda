@@ -1,8 +1,9 @@
-// Test the same indexing functions without a GPU.
+// Test the same indexing and gate functions without a GPU.
 #define HOST
 #include "kernels.cu"
 #include <cassert>
 #include <initializer_list>
+#include <cmath>
 
 static void conv(int op,float *x,float *w,float *y,unsigned n) {
     // Two depthwise groups, width 5, kernel 3, padding 1, stride 2.
@@ -59,6 +60,15 @@ int main() {
                 fold(b,col,40,0,last,part,row0,rows,2,1,4,5,1,2,3,1,2,3,40,xc,0,xh,xw,1,2,2,1,1,1,0,0,1);
         }
         for(int i=0;i<40;i++) assert(b[i]==e[i]);
+    }
+    float in[]={0,0,1,0},rec[]={0,0,0,0},bias[8]={};
+    for(int gates:{3,4}){
+        float h=0.25f,c=0.5f,out=0;
+        index1=0;
+        recurrent(in,rec,bias,&h,&c,&out,1,0,1,gates,1,0);
+        double v=0.5*std::tanh(1.);
+        double expected=gates==3?0.125+v:0.5*std::tanh(0.25+v);
+        assert(out==h && std::abs(h-expected)<1e-6);
     }
     for(int type:{2,9}){
         Half buf[2];

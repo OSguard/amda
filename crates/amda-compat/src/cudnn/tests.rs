@@ -86,6 +86,56 @@ fn variant_pack_requires_unique_ids_and_matching_counts() {
     assert_eq!(cudnnBackendDestroyDescriptor(v), 0);
 }
 #[test]
+fn rnn_weight_layout_and_training_status() {
+    let (mut h, mut d, mut data) = (null_mut(), null_mut(), null_mut());
+    assert_eq!(cudnnCreate(&mut h), 0);
+    assert_eq!(cudnnCreateRNNDescriptor(&mut d), 0);
+    assert_eq!(cudnnCreateRNNDataDescriptor(&mut data), 0);
+    assert_eq!(
+        cudnnSetRNNDescriptor_v8(d, 0, 2, 2, 1, 0, 0, 0, 0, 5, 8, 3, 2, null_mut(), 0),
+        0
+    );
+    let mut bytes = 0;
+    assert_eq!(cudnnGetRNNWeightSpaceSize(h, d, &mut bytes), 0);
+    let first = 32 * (5 + 3 + 2) + 24;
+    let next = 32 * (6 + 3 + 2) + 24;
+    assert_eq!(bytes, 4 * 2 * (first + next));
+    let mut projection = null_mut();
+    assert_eq!(
+        cudnnGetRNNWeightParams(
+            h,
+            d,
+            3,
+            bytes,
+            null_mut(),
+            8,
+            null_mut(),
+            &mut projection,
+            null_mut(),
+            null_mut()
+        ),
+        0
+    );
+    assert_eq!(projection as usize, bytes - 4 * 24);
+    assert_eq!(
+        cudnnSetRNNDataDescriptor(data, 0, 1, 3, 2, 5, [3, 1].as_ptr(), null_mut()),
+        0
+    );
+    assert_eq!(
+        cudnnGetRNNTempSpaceSizes(h, d, 1, data, &mut bytes, null_mut()),
+        UNSUP
+    );
+    assert_eq!(
+        cudnnGetRNNTempSpaceSizes(h, d, 0, data, &mut bytes, null_mut()),
+        0
+    );
+    assert_eq!(bytes, 4 * (6 * 32 + 2 * 8 + 4 * 6));
+    assert_eq!(cudnnDestroyRNNDataDescriptor(data), 0);
+    assert_eq!(cudnnDestroyRNNDescriptor(d), 0);
+    assert_eq!(cudnnDestroy(h), 0);
+}
+
+#[test]
 fn heuristic_snapshot_and_workspace() {
     let mut handle = null_mut();
     assert_eq!(cudnnCreate(&mut handle), 0);

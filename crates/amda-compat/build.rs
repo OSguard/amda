@@ -71,7 +71,7 @@ fn main() {
         let mut all_syms = Vec::new();
         all_syms.extend(collect_exports(&curand_src, None));
         all_syms.extend(collect_exports(&cudnn_src, Some("cudnn_not_supported")));
-        for file in ["backend.rs", "conv.rs"] {
+        for file in ["backend.rs", "legacy.rs", "rnn.rs"] {
             let src = fs::read_to_string(manifest_dir.join("src/cudnn").join(file)).unwrap();
             all_syms.extend(collect_exports(&src, None));
         }

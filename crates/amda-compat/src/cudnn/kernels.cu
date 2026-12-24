@@ -153,3 +153,46 @@ ENTRY void batch_rows(const void *y,void *out,unsigned count,int type,unsigned r
     int k=i/rows,q=row0+i%rows;
     store(out,i,type,load(y,q/spatial*yn+k*yk+q%spatial,type));
 }
+
+INLINE float sigmoid(float x) {
+    float a=-1.4426950408889634f*x;
+#ifdef HOST
+    float b=__builtin_exp2f(a);
+#else
+    float b;
+    asm("ex2.approx.f32 %0, %1;":"=f"(b):"f"(a));
+#endif
+    return 1.f/(1.f+b);
+}
+INLINE float activation(float x) {return 2.f*sigmoid(2.f*x)-1.f;}
+
+ENTRY void recurrent(const void *in,const void *rec,const void *bias,void *h,void *c,
+                     void *y,unsigned count,int type,int H,int gates,int pitch,int project) {
+    unsigned i=INDEX;
+    if(i>=count) return;
+    int j=i%H,b=i/H,off=b*gates*H+j;
+    float a=load(in,off,type)+load(bias,j,type);
+    float u=load(rec,off,type)+load(bias,gates*H+j,type);
+    float v=load(in,off+H,type)+load(bias,H+j,type);
+    float w=load(rec,off+H,type)+load(bias,(gates+1)*H+j,type);
+    float f=sigmoid(v+w);
+    float g=load(in,off+2*H,type)+load(bias,2*H+j,type);
+    float r=load(rec,off+2*H,type)+load(bias,(gates+2)*H+j,type);
+    float value;
+    if(gates==4) {
+        float cell=f*load(c,i,type)+sigmoid(a+u)*activation(g+r);
+        store(c,i,type,cell);
+        float o=load(in,off+3*H,type)+load(bias,3*H+j,type)
+              +load(rec,off+3*H,type)+load(bias,7*H+j,type);
+        value=sigmoid(o)*activation(cell);
+    } else {
+        float candidate=activation(g+sigmoid(a+u)*r);
+        value=candidate+f*(load(h,i,type)-candidate);
+    }
+    store(h,i,type,value);
+    if(!project) store(y,b*pitch+j,type,value);
+}
+ENTRY void copy_state(const void *src,void *dst,unsigned count,int type,int width,int pitch) {
+    unsigned i=INDEX;
+    if(i<count) store(dst,i/width*pitch+i%width,type,src?load(src,i,type):0.f);
+}

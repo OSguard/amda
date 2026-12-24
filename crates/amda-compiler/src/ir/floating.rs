@@ -289,7 +289,7 @@ fn ftz_matters(mode: u8, op: &IrOp, round_int: Option<FloatRoundIntMode>, clean:
 
 /// Whether an operation without `.ftz` could tell a flushing MODE from an
 /// IEEE one.
-fn needs_denormals(op: &IrOp, clean: &[bool]) -> bool {
+fn needs_denormals(op: &IrOp, clean: &[bool], target: IsaTarget) -> bool {
     use IrType::{Bf16, F32};
     match op {
         IrOp::CvtFp8x2 { .. } => true,
@@ -314,6 +314,18 @@ fn needs_denormals(op: &IrOp, clean: &[bool]) -> bool {
         | IrOp::Setp {
             ty: F32, lhs, rhs, ..
         } => !is_clean(lhs, clean) || !is_clean(rhs, clean),
+        // LLVM converts between f32 and bf16 with integer code, which MODE does
+        // not affect. gfx950 has an instruction for the narrowing direction.
+        IrOp::Cvt {
+            dst_ty: F32,
+            src_ty: Bf16,
+            ..
+        } => false,
+        IrOp::Cvt {
+            dst_ty: Bf16,
+            src_ty: F32,
+            ..
+        } => target == IsaTarget::Gfx950,
         IrOp::Cvt { dst_ty, src_ty, .. } => {
             op_has_type(op, &[F32, Bf16]) && !cvt_ignores_denormals(0, *dst_ty, *src_ty, None)
         }
@@ -347,7 +359,7 @@ pub(super) enum F32Flush {
     PerOperation,
 }
 
-pub(super) fn f32_flush(k: &IrKernel) -> F32Flush {
+pub(super) fn f32_flush(k: &IrKernel, target: IsaTarget) -> F32Flush {
     use IrType::{Bf16, F32};
     let mut clean = vec![false; k.reg_types.len()];
     let mut spans = k.llvm_spans.iter().peekable();
@@ -380,7 +392,7 @@ pub(super) fn f32_flush(k: &IrKernel) -> F32Flush {
                     observed |= op_has_type(op, &[F32, Bf16])
                         && !cvt_ignores_denormals(*mode, dst_ty, src_ty, *round_int);
                 }
-                _ => observed |= needs_denormals(op, &clean),
+                _ => observed |= needs_denormals(op, &clean, target),
             },
             Some(LlvmCustomOp::CvtRound {
                 dst_ty,
@@ -396,7 +408,7 @@ pub(super) fn f32_flush(k: &IrKernel) -> F32Flush {
             _ => {
                 observed |= k.insts[pc..=end]
                     .iter()
-                    .any(|i| needs_denormals(&i.op, &clean));
+                    .any(|i| needs_denormals(&i.op, &clean, target));
             }
         }
         for i in &k.insts[pc..=end] {
@@ -460,9 +472,9 @@ pub(super) fn passes_deferred(op: &IrOp, deferred: &[bool]) -> bool {
 /// wait until something reads the bits of the register, such as a store.
 /// That needs every definition of the register to be a flushed value: a
 /// loaded value has to keep its bits.
-pub(super) fn deferred_flushes(k: &IrKernel) -> Vec<bool> {
+pub(super) fn deferred_flushes(k: &IrKernel, target: IsaTarget) -> Vec<bool> {
     use IrType::F32;
-    if f32_flush(k) != F32Flush::Kernel {
+    if f32_flush(k, target) != F32Flush::Kernel {
         return vec![false; k.reg_types.len()];
     }
     let mut deferred: Vec<bool> = k.reg_types.iter().map(|ty| *ty == F32).collect();
@@ -1016,6 +1028,13 @@ ret;
                 llvm.contains("= call i1 @llvm.is.fpclass.f32"),
                 "{observer}"
             );
+        }
+        // Plain conversions to and from bf16 are integer code, except on gfx950.
+        for cvt in ["cvt.rn.bf16.f32 %h,%f0;", "cvt.f32.bf16 %f7,%h;"] {
+            let ptx = FLUSHED.replace("ret;", &format!("{cvt}\nst.global.b16 [%rd+6],%h;\nret;"));
+            assert!(llvm_for(&ptx, target).contains(attr), "{cvt}");
+            let native = cvt.starts_with("cvt.rn.bf16");
+            assert_eq!(llvm_for(&ptx, IsaTarget::Gfx950).contains(attr), !native, "{cvt}");
         }
         // Halves and integers never become f32 subnormals.
         let clean = "cvt.f32.f16 %f1,%h;\ncvt.rn.f32.s32 %f2,%r;\nneg.ftz.f32 %f2,%f2;

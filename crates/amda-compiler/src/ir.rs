@@ -8966,8 +8966,8 @@ impl<'a> LlvmEmitter<'a> {
             bb_id: 0,
             ftz: None,
             ftz_inputs: false,
-            f32_flush: floating::f32_flush(kernel),
-            deferred: floating::deferred_flushes(kernel),
+            f32_flush: floating::f32_flush(kernel, target),
+            deferred: floating::deferred_flushes(kernel, target),
             raw_reads: false,
             block_terminated: false,
             current_pc: 0,
@@ -13090,7 +13090,7 @@ fn emit_llvm_kernel_with_attr(
     }
     // Without the attribute LLVM keeps IEEE denormals. That suits kernels that
     // mix .ftz with unmarked operations: each marked operation flushes itself.
-    let denormals = if floating::f32_flush(kernel) == floating::F32Flush::Kernel {
+    let denormals = if floating::f32_flush(kernel, target) == floating::F32Flush::Kernel {
         crate::llvm_toolchain::FLUSH_F32_DENORMALS_ATTR
     } else {
         ""

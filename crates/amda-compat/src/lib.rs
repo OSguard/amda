@@ -1,8 +1,9 @@
 //! Unified clean-room companion inference shims (`libamda_compat.so`):
 //! - `libcurand.so.10` (deterministic Philox-4x32-10 RNG)
 //! - `libcudnn.so.9` (SDPA routing to `amdaFlashAttention*` + clean unsupported errors for conv/RNN/BN)
+//! - `libcufft.so.{11,12}` (single-device complex and real FFTs)
 //! - Audited ELF closure for `libcusparse.so.12`, `libcusparseLt.so.0`, `libcusolver.so.{11,12}`,
-//!   `libcufft.so.{11,12}`, `libnvJitLink.so.{12,13}`, `libcupti.so.{12,13}`, `libcufile.so.0`,
+//!   `libnvJitLink.so.{12,13}`, `libcupti.so.{12,13}`, `libcufile.so.0`,
 //!   `libnvToolsExt.so.1`, and `libnvshmem_host.so.3` (`@NVSHMEM`).
 
 #![allow(non_camel_case_types, non_snake_case, clippy::not_unsafe_ptr_arg_deref)]
@@ -116,10 +117,12 @@ pub(crate) unsafe fn resolve_dyn_symbol<T: Copy>(_name: &core::ffi::CStr) -> Opt
 }
 
 pub mod cudnn;
+pub mod cufft;
 pub mod curand;
 pub mod stubs;
 
 pub use cudnn::*;
+pub use cufft::*;
 pub use curand::*;
 pub use stubs::*;
 

@@ -56,6 +56,7 @@ fn main() {
     println!("cargo:rerun-if-changed=src/curand.rs");
     println!("cargo:rerun-if-changed=src/cudnn.rs");
     println!("cargo:rerun-if-changed=src/stubs.rs");
+    println!("cargo:rerun-if-changed=src/cufft/mod.rs");
 
     let out_dir = PathBuf::from(env::var("OUT_DIR").expect("OUT_DIR must be set"));
     let symver_rs = out_dir.join("symver.rs");
@@ -68,6 +69,10 @@ fn main() {
         let stubs_src = fs::read_to_string(manifest_dir.join("src/stubs.rs")).unwrap();
 
         let mut all_syms = Vec::new();
+        let fft = fs::read_to_string(manifest_dir.join("src/cufft/mod.rs")).unwrap();
+        for group in ["fixed", "many", "exec_pair", "exec_real", "xt"] {
+            all_syms.extend(collect_exports(&fft, Some(group)));
+        }
         all_syms.extend(collect_exports(&curand_src, None));
         all_syms.extend(collect_exports(&cudnn_src, Some("cudnn_not_supported")));
         all_syms.extend(collect_exports(&stubs_src, Some("compat_status_stubs")));

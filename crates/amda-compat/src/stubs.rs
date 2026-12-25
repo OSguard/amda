@@ -1,5 +1,5 @@
 //! Clean-room link-safe ELF stubs returning standard unsupported/error status codes for
-//! `libcusparse.so.12`, `libcusparseLt.so.0`, `libcusolver.so.{11,12}`, `libcufft.so.{11,12}`,
+//! `libcusparse.so.12`, `libcusparseLt.so.0`, `libcusolver.so.{11,12}`,
 //! `libnvJitLink.so.{12,13}`, `libcupti.so.{12,13}`, `libcufile.so.0`, `libnvToolsExt.so.1`,
 //! and `libnvshmem_host.so.3` (`@NVSHMEM`).
 
@@ -447,18 +447,6 @@ compat_status_stubs!(
     cusolverDnZungqr_bufferSize,
     cusolverDnZunmqr,
     cusolverDnZunmqr_bufferSize,
-);
-
-// CUFFT_NOT_SUPPORTED = 9
-compat_status_stubs!(
-    9;
-    cufftCreate,
-    cufftDestroy,
-    cufftSetAutoAllocation,
-    cufftSetStream,
-    cufftSetWorkArea,
-    cufftXtExec,
-    cufftXtMakePlanMany,
 );
 
 // CUPTI_ERROR_NOT_SUPPORTED = 16

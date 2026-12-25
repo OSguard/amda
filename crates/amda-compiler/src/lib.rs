@@ -18,6 +18,7 @@ pub mod ggml_fingerprint;
 pub mod ggml_prefill;
 pub mod hybrid_ops;
 pub mod ir;
+pub mod lds_spill;
 pub mod llvm_toolchain;
 pub mod mmq;
 pub mod nccl_xgmi;

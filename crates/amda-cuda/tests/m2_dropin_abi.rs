@@ -1,5 +1,6 @@
 use amda_compiler::build_lz4_ptx_fatbin;
 use amda_compiler::fatbin::FATBIN_WRAPPER_MAGIC;
+use amda_compiler::tier1_has_external_llvm;
 use amda_cuda::{
     __cudaRegisterFatBinary, __cudaRegisterFatBinaryEnd, __cudaRegisterFunction, __cudaRegisterVar,
     __cudaUnregisterFatBinary, cuDeviceGetAttribute, cuGetProcAddress, cuInit, cuLaunchKernel,
@@ -560,8 +561,11 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
     let max_dyn = fattr.maxDynamicSharedSizeBytes;
     assert_eq!(
         max_dyn + fattr.sharedSizeBytes as c_int,
-        smem_prop.sharedMemPerBlockOptin as c_int
+        smem_prop.sharedMemPerBlock as c_int
     );
+    // Without external LLVM nothing beyond the LDS can be kept in VRAM.
+    let optin = if tier1_has_external_llvm() { 99 * 1024 } else { smem_prop.sharedMemPerBlock };
+    assert_eq!(smem_prop.sharedMemPerBlockOptin, optin);
     assert_eq!(
         cudaFuncSetAttribute(
             host_vec_add_attr_stub as *const c_void,
@@ -578,16 +582,15 @@ fn malloc_async_memcpy2d_func_attr_symbol_and_peer() {
         ),
         CudaErrorT::CudaErrorInvalidValue
     );
-    if smem_prop.sharedMemPerBlockOptin < 69_632 {
-        assert_eq!(
-            cudaFuncSetAttribute(
-                host_vec_add_attr_stub as *const c_void,
-                CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
-                69_632
-            ),
-            CudaErrorT::CudaErrorInvalidValue
-        );
-    }
+    // The kernel uses no shared memory, so it has no variant that keeps the excess in VRAM.
+    assert_eq!(
+        cudaFuncSetAttribute(
+            host_vec_add_attr_stub as *const c_void,
+            CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize,
+            69_632
+        ),
+        CudaErrorT::CudaErrorInvalidValue
+    );
 
     // 3. Symbol APIs
     let sym_ptr = HOST_GLOBAL_SYMBOL.as_ptr() as *const c_void;

@@ -891,7 +891,7 @@ macro_rules! fill_common_device_props {
         $out.computePreemptionSupported = 1;
         $out.canUseHostPointerForRegisteredMem = 1;
         $out.cooperativeLaunch = 0;
-        $out.sharedMemPerBlockOptin = $lds;
+        $out.sharedMemPerBlockOptin = crate::driver::shared_memory_optin_bytes(&$info);
         $out.pageableMemoryAccessUsesHostPageTables = c_int::from($info.features.unified_memory);
         $out.directManagedMemAccessFromHost = c_int::from($info.features.unified_memory);
         $out.maxBlocksPerMultiProcessor = 32;
@@ -3083,14 +3083,12 @@ pub extern "C" fn cudaFuncSetAttribute(
             name,
             static_smem,
             lds_limit,
-            native_max_dyn_smem,
+            allowed_dyn_smem: allowed_max,
             ..
         } = match driver_func_info(hfunc) {
             Ok(info) => info,
             Err(rc) => return map_cu_result(rc),
         };
-        let hw_max_dyn = lds_limit.saturating_sub(static_smem as usize);
-        let allowed_max = native_max_dyn_smem.map_or(hw_max_dyn, |n| n.max(hw_max_dyn));
         match attr {
             CudaFuncAttribute::cudaFuncAttributeMaxDynamicSharedMemorySize => {
                 if value < 0 || (value as usize) > allowed_max {

@@ -64,6 +64,8 @@ use crate::types::{
 };
 use amda_compiler::error::CompileError;
 use amda_compiler::fatbin::{FATBIN_MAGIC, FATBIN_WRAPPER_MAGIC};
+use amda_compiler::lds_spill::{LDS_SPILL_GROUP_BYTES, LDS_SPILL_MAX_SHARED_BYTES};
+use amda_compiler::tier1_has_external_llvm;
 use amda_elf::{IsaTarget, KernelMetadata};
 use amda_hal::{DeviceInfo, HalError};
 use amda_runtime::{
@@ -323,6 +325,37 @@ pub(crate) fn direct_prefill_stream(
     Ok(Some(target))
 }
 
+/// Shared memory a block may opt in to. Programs such as PyTorch pick their kernels by this value,
+/// so it includes the part that [`amda_compiler::lds_spill`] keeps in VRAM.
+pub(crate) fn shared_memory_optin_bytes(info: &DeviceInfo) -> usize {
+    let lds = info.features.lds_bytes_per_cu;
+    if lds == LDS_SPILL_GROUP_BYTES && tier1_has_external_llvm() {
+        LDS_SPILL_MAX_SHARED_BYTES as usize
+    } else {
+        lds as usize
+    }
+}
+
+/// Kernel, dynamic shared size and kernargs to record in a graph. A launch that needs more shared
+/// memory than the LDS holds, and that no native kernel covers, is recorded with its spill variant.
+fn graph_kernel(
+    ctx: &Context,
+    func: Arc<amda_runtime::KernelFunction>,
+    shared_mem: u32,
+    kernargs: Vec<u8>,
+) -> Result<(Arc<amda_runtime::KernelFunction>, u32, Vec<u8>), CUresult> {
+    let native = ctx.native_max_dynamic_shared_bytes(&func).unwrap_or(0);
+    if shared_mem as usize > native {
+        if let Some(spill) = ctx
+            .lds_spill_launch(&func, shared_mem, &kernargs)
+            .map_err(map_runtime_err)?
+        {
+            return Ok((spill.func, 0, spill.kernarg));
+        }
+    }
+    Ok((func, shared_mem, kernargs))
+}
+
 fn launch_kernel_with_packed_args(
     f: CUfunction,
     grid: [c_uint; 3],
@@ -368,6 +401,7 @@ fn launch_kernel_with_packed_args(
             buf[..packed_kernargs.len()].copy_from_slice(packed_kernargs);
             buf
         };
+        let (func, shared_mem, cap_ka) = graph_kernel(&ctx, func, shared_mem, cap_ka)?;
         let mut g = global().lock().expect("global lock");
         let cap = if is_default_stream(hStream) {
             g.default_stream_captures.get_mut(&ctx_id)
@@ -1457,7 +1491,9 @@ pub extern "C" fn cuDeviceGetAttribute(
             CU_DEVICE_ATTRIBUTE_CAN_USE_HOST_POINTER_FOR_REGISTERED_MEM => 1,
             CU_DEVICE_ATTRIBUTE_COOPERATIVE_LAUNCH => 0,
             CU_DEVICE_ATTRIBUTE_COOPERATIVE_MULTI_DEVICE_LAUNCH => 0,
-            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => lds,
+            CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN => {
+                shared_memory_optin_bytes(info) as c_int
+            }
             CU_DEVICE_ATTRIBUTE_CAN_FLUSH_REMOTE_WRITES => 0,
             CU_DEVICE_ATTRIBUTE_HOST_REGISTER_SUPPORTED => 1,
             CU_DEVICE_ATTRIBUTE_PAGEABLE_MEMORY_ACCESS_USES_HOST_PAGE_TABLES => unified,
@@ -3770,6 +3806,8 @@ pub extern "C" fn cuLaunchKernel(
                     ),
                 );
             }
+            let (func, sharedMemBytes, kernarg_bytes) =
+                graph_kernel(&ctx, func, sharedMemBytes, kernarg_bytes)?;
             let mut g = global().lock().expect("global lock");
             let cap = if is_default_stream(hStream) {
                 g.default_stream_captures.get_mut(&ctx_id)
@@ -4421,15 +4459,21 @@ pub extern "C" fn cuGraphAddKernelNode(
         }
 
         let mut g = global().lock().expect("global lock");
-        let func = g
+        let (ctx_id, func) = g
             .functions
             .get(&(params.func as usize))
-            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?
-            .func
-            .clone();
+            .map(|sf| (sf.ctx_id, sf.func.clone()))
+            .ok_or(CUresult::CUDA_ERROR_INVALID_HANDLE)?;
+        let ctx = g
+            .contexts
+            .get(&ctx_id)
+            .cloned()
+            .ok_or(CUresult::CUDA_ERROR_INVALID_CONTEXT)?;
 
         let kernarg_bytes =
             unsafe { extract_packed_kernargs(&func.metadata, params.kernel_params, params.extra)? };
+        let (func, shared_mem, kernarg_bytes) =
+            graph_kernel(&ctx, func, params.shared_mem_bytes, kernarg_bytes)?;
 
         let graph_id = hGraph as usize;
         let sg = g
@@ -4441,7 +4485,7 @@ pub extern "C" fn cuGraphAddKernelNode(
                 &func,
                 [params.grid_dim_x, params.grid_dim_y, params.grid_dim_z],
                 [params.block_dim_x, params.block_dim_y, params.block_dim_z],
-                params.shared_mem_bytes,
+                shared_mem,
                 kernarg_bytes,
                 &deps,
             )
@@ -4880,6 +4924,8 @@ pub(crate) struct FunctionInfo {
     pub local_bytes: u32,
     pub lds_limit: usize,
     pub native_max_dyn_smem: Option<usize>,
+    /// Largest dynamic shared size a program may opt in to, including the part kept in VRAM.
+    pub allowed_dyn_smem: usize,
     pub opted_in_dyn_smem: Option<usize>,
     pub ptx_arch: Option<c_int>,
 }
@@ -4907,7 +4953,12 @@ pub(crate) fn driver_func_info(hfunc: CUfunction) -> Result<FunctionInfo, CUresu
     let native_max_dyn_smem = ctx
         .as_ref()
         .and_then(|c| c.native_max_dynamic_shared_bytes(&func));
+    let spill_max = ctx.as_ref().and_then(|c| c.lds_spill_max_dynamic_bytes(&func));
     let meta = &func.metadata;
+    let allowed_dyn_smem = lds
+        .saturating_sub(meta.group_segment_fixed_size as usize)
+        .max(native_max_dyn_smem.unwrap_or(0))
+        .max(spill_max.unwrap_or(0));
     Ok(FunctionInfo {
         name: meta.name.clone(),
         max_thr: meta.max_flat_workgroup_size,
@@ -4915,6 +4966,7 @@ pub(crate) fn driver_func_info(hfunc: CUfunction) -> Result<FunctionInfo, CUresu
         local_bytes: meta.private_segment_fixed_size,
         lds_limit: lds,
         native_max_dyn_smem,
+        allowed_dyn_smem,
         opted_in_dyn_smem,
         ptx_arch,
     })
@@ -4987,11 +5039,9 @@ pub extern "C" fn cuFuncSetAttribute(
             name,
             static_smem,
             lds_limit,
-            native_max_dyn_smem,
+            allowed_dyn_smem: allowed_max,
             ..
         } = driver_func_info(hfunc)?;
-        let hw_max_dyn = lds_limit.saturating_sub(static_smem as usize);
-        let allowed_max = native_max_dyn_smem.map_or(hw_max_dyn, |n| n.max(hw_max_dyn));
         match attrib {
             CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES => {
                 if value < 0 || (value as usize) > allowed_max {
@@ -5040,7 +5090,9 @@ pub(crate) fn driver_occupancy_context_and_static_smem(
                 return Err(CUresult::CUDA_ERROR_INVALID_HANDLE);
             }
         };
-        let native_max = ctx.native_max_dynamic_shared_bytes(&kf);
+        let native_max = ctx
+            .native_max_dynamic_shared_bytes(&kf)
+            .max(ctx.lds_spill_max_dynamic_bytes(&kf));
         return Ok((
             ctx,
             kf.metadata.group_segment_fixed_size as usize,

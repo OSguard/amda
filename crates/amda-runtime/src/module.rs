@@ -521,6 +521,49 @@ impl KernelFunction {
             .get(&(backend_data_addr(backend), self.handle))
             .cloned()
     }
+
+    /// A kernel derived from `self` that is launched as is, without native replacements.
+    pub(crate) fn with_plain_kernel(
+        &self,
+        name: String,
+        handle: KernelHandle,
+        metadata: KernelMetadata,
+    ) -> Self {
+        Self {
+            name,
+            handle,
+            warp_packed_handle: None,
+            warp_packed_lds_bytes: 0,
+            mmvq_symbol: None,
+            mmq_symbol: None,
+            mmq_few_symbol: None,
+            is_mmq_fixup: false,
+            fattn_tile_symbol: None,
+            is_fattn_stream_k: false,
+            is_fattn_stream_k_fixup: false,
+            is_fattn_combine: false,
+            bf16_gemv_symbol: None,
+            topk_moe_symbol: None,
+            gdn_symbol: None,
+            gdn_mma_symbol: None,
+            is_concat_non_cont_u32: false,
+            is_dequant_q4_k_f16: false,
+            is_dequant_q5_k_f16: false,
+            is_dequant_iq4_xs_f16: false,
+            is_cvt_f32_to_f16_v4: false,
+            is_cvt_f16_to_f32_v4: false,
+            dsv4_hc_pre_symbol: None,
+            dsv4_hc_post_symbol: None,
+            quantize_mmq_symbol: None,
+            mm_ids_helper_symbol: None,
+            moe_weighted_reduction_symbol: None,
+            ssm_conv_state_symbol: None,
+            metadata,
+            ir_kernel: None,
+            tier: CompileTier::Tier1Optimizing,
+            regalloc: None,
+        }
+    }
 }
 
 struct LazyPtxModule {

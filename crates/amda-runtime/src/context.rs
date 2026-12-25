@@ -7,7 +7,8 @@ use crate::graph::{
 };
 use crate::launch::{
     alloc_kernarg_ring, async_launch_enabled, compute_dtod_min_bytes, KernargRing,
-    DTOD_BLOCK_THREADS, DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, KERNARG_RING_BYTES,
+    DTOD_BLOCK_THREADS, DTOD_KERNEL_NAME, DTOD_KERNEL_PTX, DTOD_MAX_BLOCKS, DTOD_U32_KERNEL_NAME,
+    KERNARG_RING_BYTES,
     MEMSET_D32_KERNEL_NAME, memset_d32_blocks,
 };
 use crate::memory::{MemoryPool, MemoryStats, VmmAccessProt, VmmRegistry, VMM_GRANULARITY};
@@ -828,7 +829,7 @@ impl Context {
     // A peer can read the staged input as soon as the next collective starts.
     pub(crate) fn publish_ipc_copy(&self, name: &str, args: &[u8]) -> bool {
         self.device_info.isa == amda_elf::IsaTarget::Gfx1201
-            && name == DTOD_KERNEL_NAME
+            && matches!(name, DTOD_KERNEL_NAME | DTOD_U32_KERNEL_NAME)
             && args.first_chunk::<8>().is_some_and(|dst| {
                 self.memory.is_ipc_exported(u64::from_le_bytes(*dst))
             })
@@ -1447,9 +1448,9 @@ impl Context {
         covered(dst) && covered(src)
     }
 
-    /// Copies `len` bytes with the internal grid-stride `ld/st.global.v4.u32` kernel.
+    /// Copies `len` bytes with an internal grid-stride copy kernel.
     ///
-    /// `dst` and `src` must be 16-byte aligned and non-overlapping. Any `len % 16` tail is moved
+    /// `dst` and `src` must be 16-byte aligned and non-overlapping. Any sub-word tail is moved
     /// synchronously by the HAL copy engine before the asynchronous bulk kernel is enqueued.
     pub fn copy_dtod_compute(
         &self,
@@ -1463,7 +1464,16 @@ impl Context {
                 "compute DtoD requires 16-byte aligned, non-overlapping buffers".to_owned(),
             ));
         }
-        let bulk = len & !15usize;
+        // A synchronous tail drains all dirty queues. Use the existing word
+        // kernel for the whole transfer when a vector would leave words
+        // behind. Tier 0 has no byte memory width, so keep the HAL path
+        // for the last one to three bytes.
+        let bulk = len & !3usize;
+        let (kernel, item_bytes) = if bulk.is_multiple_of(16) {
+            (DTOD_KERNEL_NAME, 16)
+        } else {
+            (DTOD_U32_KERNEL_NAME, 4)
+        };
         let tail = len - bulk;
         if tail > 0 {
             self.flush_dirty_queues()?;
@@ -1478,16 +1488,16 @@ impl Context {
             return Ok(());
         }
         let module = self.internal_module()?;
-        let func = module.kernels.get(DTOD_KERNEL_NAME).ok_or_else(|| {
+        let func = module.kernels.get(kernel).ok_or_else(|| {
             RuntimeError::InvalidArgument("internal DtoD kernel missing".to_owned())
         })?;
-        let n_vec = (bulk / 16) as u64;
-        let blocks = n_vec
+        let items = (bulk / item_bytes) as u64;
+        let blocks = items
             .div_ceil(u64::from(DTOD_BLOCK_THREADS))
             .clamp(1, DTOD_MAX_BLOCKS) as u32;
         let dst_b = dst.to_le_bytes();
         let src_b = src.to_le_bytes();
-        let n_b = n_vec.to_le_bytes();
+        let n_b = items.to_le_bytes();
         self.launch_kernel(
             func,
             [blocks, 1, 1],

@@ -168,7 +168,8 @@ mod tests {
 
     #[test]
     fn async_eager_launches_mark_dirty_and_compute_dtod_copies_exactly() {
-        let rt = Runtime::with_backend(Arc::new(MockBackend::with_isa(IsaTarget::Gfx942)));
+        let backend = Arc::new(MockBackend::with_isa(IsaTarget::Gfx942));
+        let rt = Runtime::with_backend(backend.clone());
         let ctx = rt.create_context(0).unwrap();
         ctx.set_sync_launch(false);
         let module = ctx.load_module(VEC_ADD_PTX.as_bytes()).unwrap();
@@ -216,12 +217,25 @@ mod tests {
         let dst = ctx.alloc(len).unwrap();
         let pattern: Vec<u8> = (0..len).map(|i| (i * 31 % 251) as u8).collect();
         ctx.copy_htod(src, &pattern).unwrap();
-        ctx.copy_htod(dst, &vec![0u8; len]).unwrap();
-        ctx.copy_dtod_compute(dst, src, len, None).unwrap();
-        let mut back = vec![0u8; len];
-        ctx.copy_dtoh(&mut back, dst).unwrap();
-        assert_eq!(back, pattern);
+        for bytes in (0..=17).chain(4080..=len) {
+            ctx.copy_htod(dst, &vec![0xa5; len]).unwrap();
+            ctx.copy_dtod_compute(dst, src, bytes, None).unwrap();
+            if bytes >= 4 {
+                assert_eq!(ctx.dirty_queue_count(), 1);
+            }
+            let mut back = vec![0u8; len];
+            ctx.copy_dtoh(&mut back, dst).unwrap();
+            assert_eq!(back[..bytes], pattern[..bytes]);
+            assert!(back[bytes..].iter().all(|&b| b == 0xa5));
+        }
         assert!(ctx.copy_dtod_compute(dst + 4, src, 64, None).is_err());
+
+        // A word-aligned tail must not drain earlier work on this stream.
+        ctx.copy_dtod_compute(dc, da, 64, None).unwrap();
+        let before = backend.stats().barriers_processed;
+        ctx.copy_dtod_compute(dst, src, 4088, None).unwrap();
+        assert_eq!(backend.stats().barriers_processed, before);
+        ctx.synchronize().unwrap();
 
         for p in [da, db, dc, src, dst] {
             ctx.free(p).unwrap();

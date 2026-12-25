@@ -11,6 +11,8 @@ use amda_elf::{IsaTarget, KernelArgMetadata, KernelMetadata, ValueKind};
 use std::collections::{HashMap, HashSet};
 use std::fmt::Write as _;
 
+mod simd_video;
+
 /// Symbol suffix appended to Wave64 `2×32 -> 64-lane` warp-packed companion kernels.
 pub const WARP_PACK64_SUFFIX: &str = "__amda_wp64";
 
@@ -2276,6 +2278,20 @@ fn lower_instruction(
         }
         "copysign" => {
             return lower_copysign_inst(inst, pred, inst_ty, ctx, out);
+        }
+        op if simd_video::parse_opcode(op).is_some() => {
+            return simd_video::lower_simd_video(inst, pred, ctx, out);
+        }
+        "griddepcontrol" => {
+            // A kernel starts only after the previous one in its stream has completed, so
+            // `.wait` is already satisfied and `.launch_dependents` has nothing to release early.
+            return match inst.modifiers.as_slice() {
+                [action] if action == "wait" || action == "launch_dependents" => Ok(()),
+                _ => Err(CompileError::LoweringError(format!(
+                    "unsupported griddepcontrol.{}",
+                    inst.modifiers.join(".")
+                ))),
+            };
         }
         "prefetch" | "prefetchu" | "nanosleep" | "trap" | "brkpt" => {
             // Hints / debug traps: safe no-op in lowered IR.

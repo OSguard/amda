@@ -12977,15 +12977,8 @@ fn emit_llvm_kernel_with_attr(
         }
     }
 
-    // Emit addrspace(5) allocas for all virtual IR registers (promoted to SSA by LLVM mem2reg)
-    for (idx, &ty) in kernel.reg_types.iter().enumerate() {
-        let align = ty.byte_size().max(1);
-        let lt = ty.llvm_ty();
-        let slot = LlvmEmitter::reg_slot(idx as u32);
-        let z = zero_literal(ty);
-        let _ = writeln!(out, "  {slot} = alloca {lt}, align {align}, addrspace(5)");
-        let _ = writeln!(out, "  store {lt} {z}, ptr addrspace(5) {slot}, align {align}");
-    }
+    // The register slots are declared here once the body shows which of them need a zero init.
+    let slots_at = out.len();
 
     // Conservative single-param global pointer provenance & barrier fence analysis.
     let ptr_origins = detect_single_param_global_origins(kernel);
@@ -13133,9 +13126,70 @@ fn emit_llvm_kernel_with_attr(
     }
 
     let used_md = emitter.used_no_fine_grained_md;
+    let slots = declare_reg_slots(&kernel.reg_types, &out[slots_at..]);
+    out.insert_str(slots_at, &slots);
     let _ = writeln!(out, "}}");
     let _ = writeln!(out);
     used_md
+}
+
+/// Emits the `addrspace(5)` allocas for the virtual IR registers accessed in `body` (promoted to
+/// SSA by LLVM mem2reg), with a zero init for every slot that could be read before it is written.
+///
+/// An init in the entry block turns a block-local slot into a multi-block one. mem2reg then scans
+/// that block from its start for each slot, which is quadratic in the 180k temporaries of an
+/// expanded `mma.sync` kernel and took minutes per PyTorch FlashAttention kernel.
+fn declare_reg_slots(reg_types: &[IrType], body: &str) -> String {
+    #[derive(Clone, Copy)]
+    enum Slot {
+        Unused,
+        /// All accesses so far are in this block and the first one is a store.
+        Local(usize),
+        Init,
+    }
+    let mut slots = vec![Slot::Unused; reg_types.len()];
+    let mut block = 0usize;
+    for line in body.lines() {
+        if !line.starts_with(' ') && line.ends_with(':') {
+            block += 1;
+            continue;
+        }
+        let Some((head, tail)) = line.split_once("%reg_slot_") else {
+            continue;
+        };
+        let digits = tail.bytes().take_while(u8::is_ascii_digit).count();
+        let Some(slot) = tail[..digits]
+            .parse()
+            .ok()
+            .and_then(|i: usize| slots.get_mut(i))
+        else {
+            continue;
+        };
+        *slot = match *slot {
+            Slot::Unused if head.starts_with("  store ") => Slot::Local(block),
+            Slot::Local(b) if b == block => Slot::Local(b),
+            _ => Slot::Init,
+        };
+    }
+
+    let mut decls = String::new();
+    for (idx, (&ty, slot)) in reg_types.iter().zip(slots).enumerate() {
+        if matches!(slot, Slot::Unused) {
+            continue;
+        }
+        let align = ty.byte_size().max(1);
+        let lt = ty.llvm_ty();
+        let name = LlvmEmitter::reg_slot(idx as u32);
+        let _ = writeln!(decls, "  {name} = alloca {lt}, align {align}, addrspace(5)");
+        if matches!(slot, Slot::Init) {
+            let z = zero_literal(ty);
+            let _ = writeln!(
+                decls,
+                "  store {lt} {z}, ptr addrspace(5) {name}, align {align}"
+            );
+        }
+    }
+    decls
 }
 
 fn kernel_needs_workgroup_fence_on_barrier(kernel: &IrKernel) -> bool {
@@ -14643,6 +14697,55 @@ mod track1_hecbench_tests {
         let llvm = emit_llvm_ir(&ir, target);
         validate_llvm_ir(&llvm).unwrap_or_else(|e| panic!("invalid LLVM IR: {e}\n{llvm}"));
         (ir, llvm)
+    }
+
+    /// Block-local slots must stay single-block allocas: an entry-block init made mem2reg
+    /// quadratic and PyTorch FlashAttention kernels took minutes to compile.
+    #[test]
+    fn only_slots_read_before_a_block_local_write_get_a_zero_init() {
+        let (ir, llvm) = lower_and_emit(
+            r#"
+.version 7.8
+.target sm_80
+.address_size 64
+.visible .entry slots(.param .u64 p) {
+    .reg .b64 %rd<2>;
+    .reg .b32 %local, %carried, %early, %unused;
+    .reg .pred %p;
+    ld.param.u64 %rd0, [p];
+    mov.u32 %carried, 0;
+LOOP:
+    ld.global.u32 %local, [%rd0];
+    add.u32 %carried, %carried, %local;
+    add.u32 %early, %early, 1;
+    setp.lt.u32 %p, %carried, 100;
+    @%p bra LOOP;
+    st.global.u32 [%rd0], %carried;
+    ret;
+}
+"#,
+            IsaTarget::Gfx1030,
+        );
+        let k = &ir.kernels[0];
+        let local = k.insts.iter().find_map(|i| match i.op {
+            IrOp::Load { dst, .. } => Some(dst),
+            _ => None,
+        });
+        let local = local.expect("global load");
+        let first = |pat: String| llvm.find(&pat);
+        let slot = |reg: u32| first(format!("  %reg_slot_{reg} = alloca i32"));
+        let init = |reg: u32| {
+            first(format!(
+                "  %reg_slot_{reg} = alloca i32, align 4, addrspace(5)\n  store i32 0, ptr addrspace(5) %reg_slot_{reg},"
+            ))
+        };
+        assert!(slot(local).is_some() && init(local).is_none(), "{llvm}");
+        let b32: Vec<u32> = (0..k.reg_types.len() as u32)
+            .filter(|&r| r != local && slot(r).is_some())
+            .collect();
+        // %carried crosses blocks and %early is read before any write. %unused has no slot.
+        assert_eq!(b32.iter().filter(|&&r| init(r).is_some()).count(), 2, "{llvm}");
+        assert_eq!(b32.len(), 2, "{llvm}");
     }
 
     #[test]

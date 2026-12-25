@@ -282,6 +282,9 @@ impl ParamRole {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IrSignature {
     pub param_roles: Vec<ParamRole>,
+    /// Per parameter: bitwise OR of the element byte sizes (`1 | 2 | 4 | 8`) of all live
+    /// global/generic accesses based on it; `0` when it is never dereferenced.
+    pub param_access_bytes: Vec<u32>,
     pub live_param_count: usize,
     pub dead_param_count: usize,
     pub global_load_count: usize,
@@ -300,6 +303,22 @@ pub struct IrSignature {
     pub warp_shfl_down_count: usize,
     pub shared_bytes: u32,
     pub inferred_qtype: Option<GgmlMmQuantType>,
+}
+
+impl IrSignature {
+    /// `true` when every live global/generic access based on parameter `idx` moves 4-byte elements
+    /// (vector accesses are expanded per element), or when there is none.
+    fn accesses_only_4_byte_elems(&self, idx: usize) -> bool {
+        self.param_access_bytes
+            .get(idx)
+            .is_none_or(|&bytes| bytes & !4 == 0)
+    }
+}
+
+/// `false` when the first template argument names an element type other than `float`.
+/// Non-type first arguments (reordered templates) are left to the structural match.
+fn leading_type_arg_is_f32_or_absent(info: &ItaniumTemplateInfo) -> bool {
+    !matches!(info.template_args.first(), Some(ItaniumTemplateArg::TypeName(t)) if t != "f")
 }
 
 fn fingerprint_trace_enabled() -> bool {
@@ -543,7 +562,7 @@ fn analyze_inst_def_use(inst: &IrInst) -> InstDefUse {
 fn compute_live_instructions_and_roles(
     k: &IrKernel,
     meta: &KernelMetadata,
-) -> (Vec<bool>, Vec<ParamRole>) {
+) -> (Vec<bool>, Vec<ParamRole>, Vec<u32>) {
     let num_params = if !meta.args.is_empty() {
         meta.args.len()
     } else {
@@ -554,6 +573,7 @@ fn compute_live_instructions_and_roles(
         return (
             vec![false; n_insts],
             vec![ParamRole::DeadIgnored; num_params],
+            vec![0; num_params],
         );
     }
 
@@ -739,11 +759,13 @@ fn compute_live_instructions_and_roles(
     struct ParamAccessRecorder<'a> {
         read: &'a mut [bool],
         write: &'a mut [bool],
+        bytes: &'a mut [u32],
     }
     impl ParamAccessRecorder<'_> {
-        fn mark(&mut self, mask: &[u64], is_rd: bool, is_wr: bool) {
+        fn mark(&mut self, mask: &[u64], elem_bytes: u32, is_rd: bool, is_wr: bool) {
             for p in 0..self.read.len() {
                 if bitset_test(mask, p) {
+                    self.bytes[p] |= elem_bytes;
                     if is_rd {
                         self.read[p] = true;
                     }
@@ -767,23 +789,26 @@ fn compute_live_instructions_and_roles(
         if let Some(rec) = record_access.as_deref_mut() {
             match &inst.op {
                 IrOp::Load {
+                    ty,
                     space: AddressSpace::Global | AddressSpace::Generic,
                     base,
                     ..
                 } => {
                     read_op_prov(base, cur, t1);
-                    rec.mark(t1, true, false);
+                    rec.mark(t1, ty.byte_size(), true, false);
                 }
                 IrOp::Store {
+                    ty,
                     space: AddressSpace::Global | AddressSpace::Generic,
                     base,
                     ..
                 } => {
                     read_op_prov(base, cur, t1);
-                    rec.mark(t1, false, true);
+                    rec.mark(t1, ty.byte_size(), false, true);
                 }
                 IrOp::Atomic {
                     dst,
+                    ty,
                     space: AddressSpace::Global | AddressSpace::Generic,
                     base,
                     ..
@@ -798,7 +823,7 @@ fn compute_live_instructions_and_roles(
                                 )
                         })
                     });
-                    rec.mark(t1, dst_live, true);
+                    rec.mark(t1, ty.byte_size(), dst_live, true);
                 }
                 _ => {}
             }
@@ -917,9 +942,11 @@ fn compute_live_instructions_and_roles(
 
     let mut global_read = vec![false; num_params];
     let mut global_write = vec![false; num_params];
+    let mut access_bytes = vec![0u32; num_params];
     let mut recorder = ParamAccessRecorder {
         read: &mut global_read,
         write: &mut global_write,
+        bytes: &mut access_bytes,
     };
     for (b_idx, &(start, end)) in blocks.iter().enumerate() {
         cur_prov.copy_from_slice(&block_in[b_idx * block_stride..(b_idx + 1) * block_stride]);
@@ -961,7 +988,7 @@ fn compute_live_instructions_and_roles(
         }
     }
 
-    (inst_is_live, roles)
+    (inst_is_live, roles, access_bytes)
 }
 
 /// Classifies every parameter of `k` / `meta` into its canonical [`ParamRole`] using
@@ -1005,7 +1032,8 @@ fn qtype_priority(qt: GgmlMmQuantType) -> u8 {
 
 /// Computes the canonical structural [`IrSignature`] of `k` and `meta`.
 pub fn compute_ir_signature(k: &IrKernel, meta: &KernelMetadata) -> IrSignature {
-    let (inst_is_live, param_roles) = compute_live_instructions_and_roles(k, meta);
+    let (inst_is_live, param_roles, param_access_bytes) =
+        compute_live_instructions_and_roles(k, meta);
     let live_param_count = param_roles.iter().filter(|r| r.is_live()).count();
     let dead_param_count = param_roles.len() - live_param_count;
 
@@ -1130,6 +1158,7 @@ pub fn compute_ir_signature(k: &IrKernel, meta: &KernelMetadata) -> IrSignature 
 
     IrSignature {
         param_roles,
+        param_access_bytes,
         live_param_count,
         dead_param_count,
         global_load_count,
@@ -1196,6 +1225,17 @@ pub fn fingerprint_ggml_rms_norm_f32(
 
     if let Some(info) = parse_itanium_template(name) {
         if info.base_name == "rms_norm_f32" && info.template_args.len() >= 7 {
+            // Newer `ggml-cuda` also instantiates `rms_norm_f32<nv_bfloat16, ...>` with the same ABI;
+            // the native kernel reads and writes `float` rows only.
+            if !leading_type_arg_is_f32_or_absent(&info) {
+                trace_fingerprint_reject(
+                    "rms_norm_f32",
+                    name,
+                    "elem_type_not_f32",
+                    format_args!("t0={:?}", info.template_args[0]),
+                );
+                return None;
+            }
             let is_f32 =
                 matches!(&info.template_args[0], ItaniumTemplateArg::TypeName(t) if t == "f");
             let has_bs = info.template_args[1].as_i64().is_some_and(|v| v > 0);
@@ -1432,6 +1472,19 @@ pub fn fingerprint_ggml_rms_norm_f32(
                 return None;
             }
         }
+        // `x`, `dst`, `mul` and `add` must be accessed as 4-byte elements: a 16-bit element type
+        // shares the ABI and the reduction structure, but not the row layout.
+        for idx in [x_idx, dst_idx, mul_ptr_idx, add_ptr_idx] {
+            if !s.accesses_only_4_byte_elems(idx) {
+                trace_fingerprint_reject(
+                    "rms_norm_f32",
+                    name,
+                    "elem_size_not_4",
+                    format_args!("param_idx={idx} bytes={:#x}", s.param_access_bytes[idx]),
+                );
+                return None;
+            }
+        }
         do_mul = s.param_roles[mul_ptr_idx].is_live();
         do_add = s.param_roles[add_ptr_idx].is_live();
         do_scale = s.param_roles[scale_out_idx].is_live();
@@ -1531,10 +1584,22 @@ pub fn fingerprint_ggml_quantize_q8_1(
     {
         return None;
     }
-    let matched_name = parse_itanium_template(name).is_some_and(|info| {
-        info.base_name == "quantize_q8_1"
-            && matches!(info.template_args.first(), Some(ItaniumTemplateArg::TypeName(t)) if t == "f")
-    });
+    let info = parse_itanium_template(name).filter(|info| info.base_name == "quantize_q8_1");
+    if let Some(info) = &info {
+        // `quantize_q8_1<nv_bfloat16>` has the same ABI, but `x` holds 16-bit elements.
+        if !leading_type_arg_is_f32_or_absent(info) {
+            trace_fingerprint_reject(
+                "quantize_q8_1",
+                name,
+                "elem_type_not_f32",
+                format_args!("t0={:?}", info.template_args.first()),
+            );
+            return None;
+        }
+    }
+    let matched_name = info.is_some_and(
+        |info| matches!(info.template_args.first(), Some(ItaniumTemplateArg::TypeName(t)) if t == "f"),
+    );
 
     if let Some(k) = ir {
         let sig = compute_ir_signature(k, meta);
@@ -1565,6 +1630,15 @@ pub fn fingerprint_ggml_quantize_q8_1(
                         "p0={:?} p1={:?}",
                         sig.param_roles[0], sig.param_roles[1]
                     ),
+                );
+                return None;
+            }
+            if !sig.accesses_only_4_byte_elems(0) {
+                trace_fingerprint_reject(
+                    "quantize_q8_1",
+                    name,
+                    "elem_size_not_4",
+                    format_args!("param_idx=0 bytes={:#x}", sig.param_access_bytes[0]),
                 );
                 return None;
             }
@@ -3139,6 +3213,156 @@ mod tests {
         }));
         let k_bad = build_ir_kernel(&meta_bad, 12, bad_insts);
         assert!(fingerprint_ggml_rms_norm_f32(sym, &meta_bad, Some(&k_bad)).is_none());
+    }
+
+    /// `ld.global.<ty> [x]` -> reduction -> `st.global.<ty> [dst]`, with the element types of `x`/`dst` as given.
+    fn rms_norm_like_kernel(sym: &str, x_ty: IrType, dst_ty: IrType) -> (KernelMetadata, IrKernel) {
+        let meta = build_meta_from_sizes(
+            sym,
+            &[
+                8, 8, 4, 4, 4, 8, 8, 8, 4, // x, dst, ncols..eps
+                8, 8, 8, 8, 12, 12, 12, 12, // mul + 4x uint3
+                8, 8, 8, 8, 12, 12, 12, 12, // add + 4x uint3
+                4,  // scale_out
+            ],
+            128,
+        );
+        let load_param = |dst: u32, param_idx: u32| {
+            unpred(IrOp::LoadParam {
+                dst,
+                ty: IrType::U64,
+                param_idx,
+                offset: meta.args[param_idx as usize].offset,
+            })
+        };
+        let insts = vec![
+            load_param(0, 0),
+            load_param(1, 1),
+            unpred(IrOp::Load {
+                dst: 2,
+                ty: x_ty,
+                space: AddressSpace::Global,
+                base: IrOperand::Reg(0),
+                offset: 0,
+            }),
+            unpred(IrOp::WarpShuffle {
+                dst: 3,
+                mode: ShuffleMode::Bfly,
+                src: IrOperand::Reg(2),
+                lane_delta: IrOperand::ImmU64(16),
+                width: 32,
+            }),
+            unpred(IrOp::UnaryMath {
+                op: UnaryMathOp::Rsqrt,
+                dst: 4,
+                ty: IrType::F32,
+                src: IrOperand::Reg(3),
+            }),
+            unpred(IrOp::Store {
+                ty: dst_ty,
+                space: AddressSpace::Global,
+                base: IrOperand::Reg(1),
+                offset: 0,
+                src: IrOperand::Reg(4),
+            }),
+        ];
+        let k = build_ir_kernel(&meta, 5, insts);
+        (meta, k)
+    }
+
+    #[test]
+    fn rms_norm_with_16_bit_elements_is_not_replaced_by_the_f32_kernel() {
+        // Same 26/27-argument ABI and structure as the `float` instantiation (llama.cpp `norm.cu`).
+        let bf16_sym =
+            "_Z12rms_norm_f32I13__nv_bfloat16Li32ELi1ELb1ELb0ELb0ELb0EfvEvPKT_PS1_iiilllf";
+        let (meta, k) = rms_norm_like_kernel(bf16_sym, IrType::U64, IrType::U64);
+        assert_eq!(fingerprint_ggml_rms_norm_f32(bf16_sym, &meta, None), None);
+        assert_eq!(
+            fingerprint_ggml_rms_norm_f32(bf16_sym, &meta, Some(&k)),
+            None
+        );
+
+        // Without a usable symbol the accessed element size decides: scalar path (16 bit) and
+        // `float4`-like path (four 16-bit elements moved as one 64-bit value).
+        let stripped = "stripped_norm";
+        for (x_ty, dst_ty) in [
+            (IrType::U16, IrType::U16),
+            (IrType::U64, IrType::U64),
+            (IrType::F32, IrType::U16),
+            (IrType::U16, IrType::F32),
+        ] {
+            let (meta, k) = rms_norm_like_kernel(stripped, x_ty, dst_ty);
+            assert_eq!(
+                fingerprint_ggml_rms_norm_f32(stripped, &meta, Some(&k)),
+                None,
+                "x={x_ty:?} dst={dst_ty:?}"
+            );
+        }
+        let (meta, k) = rms_norm_like_kernel(stripped, IrType::F32, IrType::F32);
+        assert!(fingerprint_ggml_rms_norm_f32(stripped, &meta, Some(&k)).is_some());
+    }
+
+    #[test]
+    fn quantize_q8_1_with_16_bit_elements_is_not_replaced_by_the_f32_kernel() {
+        let kernel = |sym: &str, x_ty: IrType| {
+            let meta = build_meta_from_sizes(sym, &[8, 8, 8, 8, 8, 8, 8, 4, 12], 0);
+            let load_param = |dst: u32, param_idx: u32| {
+                unpred(IrOp::LoadParam {
+                    dst,
+                    ty: IrType::U64,
+                    param_idx,
+                    offset: meta.args[param_idx as usize].offset,
+                })
+            };
+            let insts = vec![
+                load_param(0, 0),
+                load_param(1, 1),
+                unpred(IrOp::Load {
+                    dst: 2,
+                    ty: x_ty,
+                    space: AddressSpace::Global,
+                    base: IrOperand::Reg(0),
+                    offset: 0,
+                }),
+                unpred(IrOp::WarpShuffle {
+                    dst: 3,
+                    mode: ShuffleMode::Bfly,
+                    src: IrOperand::Reg(2),
+                    lane_delta: IrOperand::ImmU64(4),
+                    width: 32,
+                }),
+                unpred(IrOp::Bin {
+                    op: BinOp::Div,
+                    dst: 4,
+                    ty: IrType::F32,
+                    lhs: IrOperand::Reg(3),
+                    rhs: IrOperand::ImmF64(127.0),
+                }),
+                unpred(IrOp::Store {
+                    ty: IrType::U32,
+                    space: AddressSpace::Global,
+                    base: IrOperand::Reg(1),
+                    offset: 0,
+                    src: IrOperand::Reg(4),
+                }),
+            ];
+            let k = build_ir_kernel(&meta, 5, insts);
+            (meta, k)
+        };
+        let bf16_sym = "_Z13quantize_q8_1I13__nv_bfloat16EvPKT_Pvlllllj5uint3";
+        let (meta, k) = kernel(bf16_sym, IrType::U64);
+        assert_eq!(fingerprint_ggml_quantize_q8_1(bf16_sym, &meta, None), None);
+        assert_eq!(
+            fingerprint_ggml_quantize_q8_1(bf16_sym, &meta, Some(&k)),
+            None
+        );
+        let (meta, k) = kernel("stripped_quant", IrType::U64);
+        assert_eq!(
+            fingerprint_ggml_quantize_q8_1("stripped_quant", &meta, Some(&k)),
+            None
+        );
+        let (meta, k) = kernel("stripped_quant", IrType::F32);
+        assert!(fingerprint_ggml_quantize_q8_1("stripped_quant", &meta, Some(&k)).is_some());
     }
 
     #[test]

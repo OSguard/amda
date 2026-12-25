@@ -2277,16 +2277,24 @@ pub fn fingerprint_ggml_fattn_tile(
 
     let sig = ir.map(|k| compute_ir_signature(k, meta));
 
+    let hint = try_parse_fattn_symbol_hint(name);
+
     // Strict live-parameter safety gate when `IrKernel` is available:
-    // - Refuse substitution if `param_6` (`kv_rows` sparse QSA index pointer) is live.
+    // - `param_6` (`kv_rows`, the list of K/V rows to read) may be live only as a read-only pointer
+    //   of a kernel recognized by its symbol. `flash_attn_ext_f16` has no template argument for it
+    //   and tests the pointer at run time, so `decode_ggml_fattn_tile_launch` decides per launch:
+    //   null takes the native kernel, anything else runs the translated one.
     // - Refuse substitution if `param_38` (`fattn_bias_indexed`) or any trailing `param_39+` is live.
     if let Some(s) = sig.as_ref() {
-        if s.param_roles[6].is_live() {
+        let kv_rows = s.param_roles[6];
+        let decided_at_launch = kv_rows == ParamRole::LiveGlobalReadPtr
+            && matches!(hint, SymbolHint::Matched(_));
+        if kv_rows.is_live() && !decided_at_launch {
             trace_fingerprint_reject(
                 "fattn_tile",
                 name,
                 "live_kv_rows_param_6",
-                format_args!("role={:?}", s.param_roles[6]),
+                format_args!("role={kv_rows:?}"),
             );
             return None;
         }
@@ -2312,7 +2320,7 @@ pub fn fingerprint_ggml_fattn_tile(
         return None;
     }
 
-    match try_parse_fattn_symbol_hint(name) {
+    match hint {
         SymbolHint::Matched(parsed) => return Some(parsed),
         SymbolHint::ExplicitUnsupported => return None,
         SymbolHint::Unrecognized => {}
@@ -3682,7 +3690,7 @@ mod tests {
     }
 
     #[test]
-    fn fattn_ir_first_matches_dead_trailing_structs_and_strictly_rejects_live_bias_or_kv_rows() {
+    fn fattn_ir_first_matches_dead_trailing_structs_and_strictly_rejects_live_bias() {
         let mut sizes = vec![4u32; 40];
         for s in sizes.iter_mut().take(9) {
             *s = 8;
@@ -3820,10 +3828,30 @@ mod tests {
                     .is_none(),
                 "must reject live param_{live_unsupported_param} on renamed symbol"
             );
-            assert!(
-                fingerprint_ggml_fattn_tile(valid_10_sym, &meta, Some(&k_unsafe)).is_none(),
-                "must reject live param_{live_unsupported_param} even on valid mangled symbol"
+            // `flash_attn_ext_f16` tests `kv_rows` (`param_6`) at run time, so its value decides at launch.
+            assert_eq!(
+                fingerprint_ggml_fattn_tile(valid_10_sym, &meta, Some(&k_unsafe)).is_some(),
+                live_unsupported_param == 6,
+                "live param_{live_unsupported_param} on valid mangled symbol"
             );
         }
+
+        // Writing through `kv_rows` is not the upstream kernel, whatever the symbol says.
+        let mut write_insts = base_insts;
+        write_insts.push(unpred(IrOp::LoadParam {
+            dst: 7,
+            ty: IrType::U64,
+            param_idx: 6,
+            offset: meta.args[6].offset,
+        }));
+        write_insts.push(unpred(IrOp::Store {
+            ty: IrType::F32,
+            space: AddressSpace::Global,
+            base: IrOperand::Reg(7),
+            offset: 0,
+            src: IrOperand::Reg(6),
+        }));
+        let k_write = build_ir_kernel(&meta, 10, write_insts);
+        assert!(fingerprint_ggml_fattn_tile(valid_10_sym, &meta, Some(&k_write)).is_none());
     }
 }

@@ -84,6 +84,9 @@ impl Tensor {
 }
 /// Scratch limit in elements. Larger problems run in several blocks of rows.
 const SCRATCH: usize = 64 * 1024 * 1024;
+/// Scratch limit for a batched NHWC forward product. A window buffer that outgrows the last level
+/// cache costs more than the extra products, so blocks hold several images only up to this size.
+const FORWARD_SCRATCH: usize = 12 * 1024 * 1024;
 pub struct Plan {
     x: Tensor,
     w: Tensor,
@@ -196,7 +199,12 @@ impl Plan {
         let (mut rows, mut scratch) = (if batched { m * x.dim[0] } else { m }, 0);
         if gemm.is_some() && (!point || copies) {
             let width = if copies { r + k } else { r };
-            rows = rows.min((SCRATCH / width).max(1));
+            let limit = if op == 0 && batched {
+                FORWARD_SCRATCH.max(m * width).min(SCRATCH)
+            } else {
+                SCRATCH
+            };
+            rows = rows.min((limit / width).max(1));
             scratch = rows * width;
         }
         Ok(Self {

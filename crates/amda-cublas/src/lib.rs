@@ -1128,6 +1128,9 @@ fn compute_asm_split_k(
         return (n_tiles, 1, use_sp);
     }
     let mut sk = (slots / n_tiles).clamp(1, max_sk);
+    if matches!(shape, AsmShapeIdx::S64x64) && n_tiles >= cu_count / 2 {
+        sk = sk.min(2);
+    }
     let iters = k_iters.div_ceil(sk);
     while sk > 1 && k_iters.div_ceil(sk - 1) == iters {
         sk -= 1;
@@ -1419,9 +1422,15 @@ fn select_gemm_strategy(
             return GemmStrategy::Asm128x64;
         }
         if skinny_large {
-            // On 304 CUs (MI300X), e.g. 18944x512 gives 148x4 = 592 WGs (2 WGs/CU -> 592/608 slots)
-            // with Asm128x128 vs 74x4 = 296 WGs (1 WG/CU) with Asm256x128.
-            if cu_count == 304 && caps.has_asm_128 && t128 > cu && t128 <= cu * 2 {
+            // On 304 CUs (MI300X), prefer Asm256x128 when it fills >= 93.75% of CUs in 1 wave
+            // (e.g. 18944x512 -> 74x4 = 296/304 WGs, 632.5 TF/s vs 585.3 TF/s on Asm128x128),
+            // while keeping Asm128x128 for shapes like 14336x512 (224 vs 448 WGs).
+            if cu_count == 304
+                && caps.has_asm_128
+                && t128 > cu
+                && t128 <= cu * 2
+                && !(caps.has_asm_256x128 && t_256x128 >= (cu * 15) / 16)
+            {
                 return GemmStrategy::Asm128x128;
             }
             if caps.has_asm_256x128 {
@@ -11944,8 +11953,10 @@ mod tests {
         assert_eq!(select_gemm_strategy(512, 3584, 18944, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(4096, 256, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
         assert_eq!(select_gemm_strategy(256, 4096, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x64);
-        assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 304, asm_caps), GemmStrategy::Asm128x128);
-        assert_eq!(select_gemm_strategy(512, 18944, 3584, 1, 304, asm_caps), GemmStrategy::Asm128x128);
+        assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 304, asm_caps), GemmStrategy::Asm256x128);
+        assert_eq!(select_gemm_strategy(512, 18944, 3584, 1, 304, asm_caps), GemmStrategy::Asm256x128);
+        assert_eq!(select_gemm_strategy(14336, 512, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x128);
+        assert_eq!(select_gemm_strategy(512, 14336, 4096, 1, 304, asm_caps), GemmStrategy::Asm128x128);
         assert_eq!(select_gemm_strategy(18944, 512, 3584, 1, 256, asm_caps), GemmStrategy::Asm256x224);
         // Transpose-to-ASM TN eligibility for NN, NT, and TT (and TN skipped).
         assert_eq!(
@@ -12322,14 +12333,19 @@ mod tests {
             select_gemm_strategy(3200, 3200, 4096, 1, 256, caps),
             GemmStrategy::Asm256x224
         );
-        // Tall-skinny 18944x512x3584: avoid 296-WG (1.16-wave) tail on 256 CUs;
-        // on 304 CUs (MI300X) use 2 WGs/CU Asm128x128 (592/608 slots).
+        // Tall-skinny 18944x512x3584: avoid 296-WG (1.16-wave) tail on 256 CUs (use Asm256x224);
+        // on 304 CUs (MI300X), 296/304 WGs (97.4% 1-wave fill) with Asm256x128 beats Asm128x128
+        // (632.5 vs 585.3 TF/s live), whereas 14336x512 (224/304 WGs) uses 2 WGs/CU Asm128x128.
         assert_eq!(
             select_gemm_strategy(18944, 512, 3584, 1, 256, caps),
             GemmStrategy::Asm256x224
         );
         assert_eq!(
             select_gemm_strategy(18944, 512, 3584, 1, 304, caps),
+            GemmStrategy::Asm256x128
+        );
+        assert_eq!(
+            select_gemm_strategy(14336, 512, 4096, 1, 304, caps),
             GemmStrategy::Asm128x128
         );
     }

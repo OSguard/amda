@@ -2444,15 +2444,14 @@ pub mod linux {
         }
     }
 
-    // KFD remaps HDP_MEM_FLUSH_CNTL at byte 0 and HDP_REG_FLUSH_CNTL at 4.
-    // Only the former drains host writes to memory. Never map this BO into GPUVM.
-    struct HdpPage {
+    // One host-mapped KFD page. Never mapped into GPUVM.
+    struct KfdHostPage {
         addr: usize,
         handle: u64,
     }
 
-    impl HdpPage {
-        fn map(fd: c_int, gpu_id: u32) -> Option<Self> {
+    impl KfdHostPage {
+        fn map(fd: c_int, mmap_fd: c_int, gpu_id: u32, flags: u32) -> Option<Self> {
             // Reserve a unique page-aligned VA for the KFD allocation.
             unsafe {
                 let va = mmap(
@@ -2472,7 +2471,7 @@ pub mod linux {
                     handle: 0,
                     mmap_offset: 0,
                     gpu_id,
-                    flags: KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE,
+                    flags,
                 };
                 if ioctl(
                     fd,
@@ -2492,7 +2491,7 @@ pub mod linux {
                     PAGE_SIZE,
                     PROT_READ | PROT_WRITE,
                     MAP_FIXED | MAP_SHARED,
-                    fd,
+                    mmap_fd,
                     args.mmap_offset as c_long,
                 ) as usize
                     == MAP_FAILED
@@ -2520,16 +2519,50 @@ pub mod linux {
         }
     }
 
+    // KFD remaps HDP_MEM_FLUSH_CNTL at byte 0 and HDP_REG_FLUSH_CNTL at 4.
+    // Only the former drains host writes to memory.
+    struct HdpPage {
+        flush: KfdHostPage,
+        /// VRAM page that nothing writes. Reading it drains the posted flush write.
+        readback: Option<KfdHostPage>,
+    }
+
+    impl HdpPage {
+        fn map(fd: c_int, drm_fd: c_int, gpu_id: u32) -> Option<Self> {
+            let flush = KfdHostPage::map(
+                fd,
+                fd,
+                gpu_id,
+                KFD_IOC_ALLOC_MEM_FLAGS_MMIO_REMAP | KFD_IOC_ALLOC_MEM_FLAGS_WRITABLE,
+            )?;
+            let readback =
+                KfdHostPage::map(fd, drm_fd, gpu_id, select_kfd_alloc_flags(false, false, false));
+            Some(Self { flush, readback })
+        }
+
+        fn release(self, fd: c_int) {
+            if let Some(page) = self.readback {
+                page.release(fd);
+            }
+            self.flush.release(fd);
+        }
+    }
+
     fn publish_host_write(hdp: Option<&HdpPage>) {
         if let Some(page) = hdp {
             // A compiler release fence alone cannot drain WC stores. Use a full
-            // hardware fence before MMIO, then drain the posted MMIO write as
-            // in the gfx1030 reproducer. The read is not a completion flag.
+            // hardware fence before MMIO, then drain the posted MMIO write with
+            // a read from the same device. Do not read the flush register: some
+            // systems answer that with a PCIe Unsupported Request (#227).
+            // The read is not a completion flag.
             fence(Ordering::SeqCst);
-            let reg = page.addr as *mut u32;
+            let reg = page.flush.addr as *mut u32;
+            let readback = page.readback.as_ref().map_or(reg, |p| p.addr as *mut u32);
             unsafe {
                 core::ptr::write_volatile(reg, 0);
-                core::ptr::read_volatile(reg);
+                // The VRAM mapping is write-combined, so its loads may pass the store.
+                fence(Ordering::SeqCst);
+                core::ptr::read_volatile(readback);
             }
         } else {
             fence(Ordering::Release);
@@ -2680,8 +2713,11 @@ pub mod linux {
         let mut words = [0u32, 1, 42];
         let ptr = words.as_mut_ptr();
         let page = HdpPage {
-            addr: ptr.wrapping_add(1) as usize,
-            handle: 0,
+            flush: KfdHostPage {
+                addr: ptr.wrapping_add(1) as usize,
+                handle: 0,
+            },
+            readback: None,
         };
         let dst = KfdResolvedSlice {
             host_ptr: ptr.cast(),
@@ -2702,8 +2738,11 @@ pub mod linux {
         let mut words = [7u32, 9];
         let ptr = words.as_mut_ptr();
         let page = HdpPage {
-            addr: ptr as usize,
-            handle: 0,
+            flush: KfdHostPage {
+                addr: ptr as usize,
+                handle: 0,
+            },
+            readback: None,
         };
         let src = KfdResolvedSlice {
             host_ptr: ptr.cast(),
@@ -3053,7 +3092,7 @@ pub mod linux {
 
             for rt in &mut dev_rt {
                 if !rt.is_apu {
-                    rt.hdp = HdpPage::map(fd, rt.gpu_id);
+                    rt.hdp = HdpPage::map(fd, rt.drm_fd, rt.gpu_id);
                 }
                 if std::env::var("AMDA_TRACE_KFD_VA").as_deref() == Ok("1") {
                     let mode = if rt.hdp.is_some() {

@@ -408,7 +408,7 @@ fn resolve_extended_cuda_api() -> &'static ExtendedCudaApi {
     })
 }
 
-const CUBLAS_VERSION: c_int = 13050;
+const CUBLAS_VERSION: c_int = 130_500;
 
 pub type CublasHandleT = *mut c_void;
 
@@ -793,31 +793,51 @@ struct FastKernels {
     asm_db_128x96_nn: [usize; 2],
     /// Standalone lazily-JIT-compiled CDNA3/CDNA4 skinny/Stream-K/DB-FP8/PP `.s` module.
     cdna_skinny_sk_module: usize,
+    sk_32x16: [usize; 2],
+    sk_64x16: [usize; 2],
     sk_32x64: [usize; 2],
     sk_32x128: [usize; 2],
     sk_128x32: [usize; 2],
     sk_db_64x64: [usize; 2],
     sk_persist_128x64: [usize; 2],
+    sk_persist_256x256: [usize; 2],
+    sk_persist_256x256_nn: [usize; 2],
+    sk_persist_256x256_fp8: [usize; 4],
     sk_db_128x128_fp8: [usize; 4],
     sk_256x256_fp8: [usize; 4],
     sk_256x224_fp8: [usize; 4],
     sk_256x256_nn: [usize; 2],
     cdna4_pp_256x256: [usize; 2],
+    sk_gemv_tn: [usize; 2],
+    sk_gemv_tn_r2: [usize; 2],
+    sk_gemv_tn_r1: [usize; 2],
+    sk_gemv_tn_k256: [usize; 2],
+    sk_gemv_tn_k512: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
 struct LoadedCdnaSkinnySkKernels {
     module: usize,
+    k32x16: [usize; 2],
+    k64x16: [usize; 2],
     k32x64: [usize; 2],
     k32x128: [usize; 2],
     k128x32: [usize; 2],
     k64x64: [usize; 2],
     persist_128x64: [usize; 2],
+    persist_256x256: [usize; 2],
+    persist_256x256_nn: [usize; 2],
+    persist_256x256_fp8: [usize; 4],
     db_128x128_fp8: [usize; 4],
     swar_256x256_fp8: [usize; 4],
     swar_256x224_fp8: [usize; 4],
     nn_256x256: [usize; 2],
     cdna4_pp_256x256: [usize; 2],
+    gemv_tn: [usize; 2],
+    gemv_tn_r2: [usize; 2],
+    gemv_tn_r1: [usize; 2],
+    gemv_tn_k256: [usize; 2],
+    gemv_tn_k512: [usize; 2],
 }
 
 #[derive(Clone, Copy, Default)]
@@ -852,7 +872,7 @@ const FLASH_ATTN_MODULE_REQUEST: &str = "; AMDA_FLASH_ATTN_MODULE v7\0";
 const Q4_GEMV_MODULE_REQUEST: &str = "; AMDA_Q4_GEMV_MODULE v1\0";
 const F32_MFMA_MODULE_REQUEST: &str = "; AMDA_F32_MFMA_MODULE v10\0";
 const CDNA3_BF16_DB_MODULE_REQUEST: &str = "; AMDA_CDNA3_BF16_DB_MODULE v6\0";
-const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v3\0";
+const CDNA_SKINNY_SK_MODULE_REQUEST: &str = "; AMDA_CDNA_SKINNY_SK_MODULE v9\0";
 const MAX_TUNE_C_TMP_BYTES: usize = 128 * 1024 * 1024;
 const TILE128_MN: u32 = 128;
 const TILE256_M: u32 = 256;
@@ -862,7 +882,9 @@ const SKINNY_128X64_M: u32 = 128;
 const SKINNY_128X64_N: u32 = 64;
 const SKINNY_64X64_MN: u32 = 64;
 const SKINNY_THREADS: u32 = 256;
-const PERSIST_SK_MAX_TILES: u32 = 4096;
+const PERSIST_SK_MAX_TILES: u32 = 8192;
+const PERSIST_SK_256_MAX_WGS: u32 = 304;
+const PERSIST_SK_256_PARTIAL_BYTES: usize = 256 * 256 * 4;
 const STREAMK_THREADS: u32 = 256;
 const STREAMK_PARTIAL_ELEMS: usize = 128 * 128;
 const ASM_SPLITK_WS_BYTES: usize = 64 * 1024 * 1024;
@@ -936,11 +958,14 @@ enum GemmStrategy {
     Asm128x128,
     Asm128x64,
     Asm64x64,
+    Skinny32x16,
+    Skinny64x16,
     Skinny32x64,
     Skinny32x128,
     Skinny128x32,
     Db64x64,
     AsmPersistSk128x64,
+    AsmPersistSk256x256,
     Db128x112,
     Db256x160,
     Db128x96,
@@ -979,11 +1004,14 @@ impl GemmStrategy {
                 | Self::Asm128x128
                 | Self::Asm128x64
                 | Self::Asm64x64
+                | Self::Skinny32x16
+                | Self::Skinny64x16
                 | Self::Skinny32x64
                 | Self::Skinny32x128
                 | Self::Skinny128x32
                 | Self::Db64x64
                 | Self::AsmPersistSk128x64
+                | Self::AsmPersistSk256x256
                 | Self::Db128x112
                 | Self::Db256x160
                 | Self::Db128x96
@@ -995,7 +1023,8 @@ impl GemmStrategy {
     }
 
     const fn supports_split_k_override(self) -> bool {
-        self.is_any_asm() && !matches!(self, Self::AsmPersistSk128x64)
+        self.is_any_asm()
+            && !matches!(self, Self::AsmPersistSk128x64 | Self::AsmPersistSk256x256)
     }
 }
 
@@ -1008,11 +1037,14 @@ struct GemmKernelCaps {
     has_asm_128: bool,
     has_asm_128x64: bool,
     has_asm_64x64: bool,
+    has_sk_32x16: bool,
+    has_sk_64x16: bool,
     has_sk_32x64: bool,
     has_sk_32x128: bool,
     has_sk_128x32: bool,
     has_sk_db_64x64: bool,
     has_asm_persist_sk_128x64: bool,
+    has_asm_persist_sk_256x256: bool,
     has_db_128x112: bool,
     has_db_256x160: bool,
     has_db_128x96: bool,
@@ -1038,7 +1070,13 @@ fn collect_gemm_candidates(
     include_tile64: bool,
 ) -> Vec<GemmStrategy> {
     let tiles_128x64 = m.div_ceil(SKINNY_128X64_M).saturating_mul(n.div_ceil(SKINNY_128X64_N));
-    let mut cands = Vec::with_capacity(23);
+    let mut cands = Vec::with_capacity(25);
+    if caps.has_sk_32x16 && n <= 64 {
+        cands.push(GemmStrategy::Skinny32x16);
+    }
+    if caps.has_sk_64x16 && n <= 64 {
+        cands.push(GemmStrategy::Skinny64x16);
+    }
     if caps.has_sk_32x64 && m <= 128 {
         cands.push(GemmStrategy::Skinny32x64);
     }
@@ -1053,6 +1091,15 @@ fn collect_gemm_candidates(
     }
     if caps.has_asm_persist_sk_128x64 && batch == 1 && tiles_128x64 <= PERSIST_SK_MAX_TILES {
         cands.push(GemmStrategy::AsmPersistSk128x64);
+    }
+    let tiles_256_sq = m.div_ceil(256).saturating_mul(n.div_ceil(256));
+    if caps.has_asm_persist_sk_256x256
+        && batch == 1
+        && m >= 256
+        && n >= 256
+        && (16..=PERSIST_SK_MAX_TILES).contains(&tiles_256_sq)
+    {
+        cands.push(GemmStrategy::AsmPersistSk256x256);
     }
     if caps.has_db_128x112 && batch == 1 {
         cands.push(GemmStrategy::Db128x112);
@@ -1377,11 +1424,13 @@ fn compute_asm_split_k_with_overrides(
         .max(1)
         .saturating_mul(wgs_per_cu_override.unwrap_or_else(|| shape.wgs_per_cu(arch)));
     let work = u64::from(m).saturating_mul(u64::from(n)).saturating_mul(u64::from(k));
-    if (work <= 1024 * 1024 * 1024 && n_tiles >= cu_count / 2) || n_tiles >= (slots * 2) / 3 {
+    if (bn_override != Some(16) && work <= 1024 * 1024 * 1024 && n_tiles >= cu_count / 2)
+        || n_tiles >= (slots * 2) / 3
+    {
         return (n_tiles, 1, use_sp);
     }
     let mut sk = (slots / n_tiles).clamp(1, max_sk);
-    if matches!(shape, AsmShapeIdx::S64x64) && n_tiles >= cu_count / 2 {
+    if bn_override != Some(16) && matches!(shape, AsmShapeIdx::S64x64) && n_tiles >= cu_count / 2 {
         sk = sk.min(2);
     }
     let iters = k_iters.div_ceil(sk);
@@ -1690,6 +1739,95 @@ fn launch_asm_gemm_kernel(
 }
 
 #[allow(clippy::too_many_arguments)]
+fn launch_asm_persist_sk_256x256_kernel(
+    api: &CudaDispatchTable,
+    stream: CUstream,
+    fn_handle: usize,
+    dtype: AsmDtypeIdx,
+    is_fnuz_fp8: bool,
+    mut d_a: u64,
+    mut d_b: u64,
+    mut d_c: u64,
+    mut a_scale_ptr: u64,
+    mut b_scale_ptr: u64,
+    mut m: u32,
+    mut n: u32,
+    mut k: u32,
+    lda: u32,
+    ldb: u32,
+    mut ldc: u32,
+    sa: u64,
+    sb: u64,
+    mut sc: u64,
+    alpha: f32,
+    mut out_kind: u32,
+    mut flags: u32,
+    cu_count: u32,
+    sk_ws: Option<(u64, u64, u32)>,
+) -> Result<(), CublasStatusT> {
+    if fn_handle == 0 {
+        return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+    }
+    let (mut ws_p, mut ws_f, nwgs) = sk_ws.ok_or(CublasStatusT::CUBLAS_STATUS_INTERNAL_ERROR)?;
+    let n_tiles = m.div_ceil(256).saturating_mul(n.div_ceil(256)).max(1);
+    if n_tiles > PERSIST_SK_MAX_TILES {
+        return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+    }
+    let bk_elems = 128u32 / dtype.elem_bytes();
+    let k_iters = k.div_ceil(bk_elems).max(1);
+    let total_units = u64::from(n_tiles).saturating_mul(u64::from(k_iters));
+    let mut w_launch = u32::try_from(total_units.min(u64::from(cu_count.max(1))))
+        .unwrap_or(cu_count.max(1))
+        .min(nwgs)
+        .max(1);
+    let eb = u64::from(dtype.elem_bytes());
+    let mut lda_bytes = lda.saturating_mul(dtype.elem_bytes());
+    let mut ldb_bytes = ldb.saturating_mul(dtype.elem_bytes());
+    let mut sa_bytes = sa.saturating_mul(eb);
+    let mut sb_bytes = sb.saturating_mul(eb);
+    let mut alpha_eff = asm_effective_alpha(dtype, alpha, is_fnuz_fp8);
+    let mut params_20: [*mut c_void; 20] = [
+        (&mut d_a as *mut u64).cast(),
+        (&mut d_b as *mut u64).cast(),
+        (&mut d_c as *mut u64).cast(),
+        (&mut ws_p as *mut u64).cast(),
+        (&mut a_scale_ptr as *mut u64).cast(),
+        (&mut b_scale_ptr as *mut u64).cast(),
+        (&mut m as *mut u32).cast(),
+        (&mut n as *mut u32).cast(),
+        (&mut k as *mut u32).cast(),
+        (&mut lda_bytes as *mut u32).cast(),
+        (&mut ldb_bytes as *mut u32).cast(),
+        (&mut ldc as *mut u32).cast(),
+        (&mut alpha_eff as *mut f32).cast(),
+        (&mut out_kind as *mut u32).cast(),
+        (&mut w_launch as *mut u32).cast(),
+        (&mut flags as *mut u32).cast(),
+        (&mut sa_bytes as *mut u64).cast(),
+        (&mut sb_bytes as *mut u64).cast(),
+        (&mut sc as *mut u64).cast(),
+        (&mut ws_f as *mut u64).cast(),
+    ];
+    let rc = (api.cu_launch_kernel)(
+        fn_handle as CUfunction,
+        w_launch,
+        1,
+        1,
+        512,
+        1,
+        1,
+        0,
+        stream,
+        params_20.as_mut_ptr(),
+        core::ptr::null_mut(),
+    );
+    if rc != CUDA_SUCCESS {
+        return Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED);
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
 fn launch_asm_persist_sk_128x64_kernel(
     api: &CudaDispatchTable,
     stream: CUstream,
@@ -1773,6 +1911,186 @@ fn launch_asm_persist_sk_128x64_kernel(
         Ok(())
     } else {
         Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+    }
+}
+
+fn canonicalize_unit_vector_layout(
+    m: u32,
+    n: u32,
+    k: u32,
+    ta: &mut u32,
+    lda: &mut u32,
+    tb: &mut u32,
+    ldb: &mut u32,
+) {
+    if k > 0 {
+        if m == 1 && *ta == 0 && *lda == 1 {
+            *ta = 1;
+            *lda = k;
+        }
+        if n == 1 && *tb == 1 && *ldb == 1 {
+            *tb = 0;
+            *ldb = k;
+        }
+    }
+}
+
+fn select_asm_gemv_tn(
+    fast: &FastKernels,
+    dt: AsmDtypeIdx,
+    m: u32,
+    k: u32,
+    num_cus: u32,
+) -> (usize, u32) {
+    let di = dt as usize;
+    let r1 = fast.sk_gemv_tn_r1[di];
+    let r2 = fast.sk_gemv_tn_r2[di];
+    let r4 = fast.sk_gemv_tn[di];
+    let k256 = fast.sk_gemv_tn_k256[di];
+    let k512 = fast.sk_gemv_tn_k512[di];
+    let override_rows = {
+        #[cfg(test)]
+        {
+            std::env::var("AMDA_GEMV_ROWS").ok()
+        }
+        #[cfg(not(test))]
+        {
+            static OVERRIDE: OnceLock<Option<u32>> = OnceLock::new();
+            *OVERRIDE.get_or_init(|| {
+                std::env::var("AMDA_GEMV_ROWS")
+                    .ok()
+                    .and_then(|s| s.parse::<u32>().ok())
+            })
+        }
+    };
+    match override_rows {
+        #[cfg(test)]
+        Some(ref s) if s == "1" && r1 != 0 => return (r1, 1),
+        #[cfg(test)]
+        Some(ref s) if s == "2" && r2 != 0 => return (r2, 2),
+        #[cfg(test)]
+        Some(ref s) if s == "4" && r4 != 0 => return (r4, 4),
+        #[cfg(test)]
+        Some(ref s) if s == "16" && k <= 512 && k512 != 0 => return (k512, 16),
+        #[cfg(test)]
+        Some(ref s) if s == "32" && k <= 256 && k256 != 0 => return (k256, 32),
+        #[cfg(not(test))]
+        Some(1) if r1 != 0 => return (r1, 1),
+        #[cfg(not(test))]
+        Some(2) if r2 != 0 => return (r2, 2),
+        #[cfg(not(test))]
+        Some(4) if r4 != 0 => return (r4, 4),
+        #[cfg(not(test))]
+        Some(16) if k <= 512 && k512 != 0 => return (k512, 16),
+        #[cfg(not(test))]
+        Some(32) if k <= 256 && k256 != 0 => return (k256, 32),
+        _ => {}
+    }
+    // Live MI300X sweep (v29/v31): 1 row/WG (`r1`) saturates CUs when `m <= num_cus` (e.g.
+    // hc_down m=272, router m=256 on 304 CUs), while 2 rows/WG + `nt` (`r2`) wins for larger m.
+    // Zero-LDS short-K (`k256`: 32 rows/WG, `k512`: 16 rows/WG) eliminates idle lanes & barriers.
+    let r1_limit = if num_cus > 0 { num_cus } else { 8 };
+    if m <= r1_limit && r1 != 0 {
+        (r1, 1)
+    } else if k <= 256 && k256 != 0 {
+        (k256, 32)
+    } else if k <= 512 && k512 != 0 {
+        (k512, 16)
+    } else if k <= 512 && m >= 4096 && r4 != 0 {
+        (r4, 4)
+    } else if r2 != 0 {
+        (r2, 2)
+    } else if r4 != 0 {
+        (r4, 4)
+    } else {
+        (r1, 1)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn launch_asm_gemv_tn_kernel(
+    api: &CudaDispatchTable,
+    stream: CUstream,
+    fn_handle: usize,
+    rows_per_wg: u32,
+    dtype: AsmDtypeIdx,
+    mut d_a: u64,
+    mut d_b: u64,
+    mut d_c: u64,
+    mut m: u32,
+    mut k: u32,
+    lda: u32,
+    ldb: u32,
+    mut ldc: u32,
+    sa: u64,
+    sb: u64,
+    mut sc: u64,
+    mut alpha: f32,
+    mut out_kind: u32,
+    batch: u32,
+) -> Result<(), CublasStatusT> {
+    if fn_handle == 0 || m == 0 || k == 0 || batch == 0 || rows_per_wg == 0 {
+        return Err(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED);
+    }
+    let mut zero_ptr: u64 = 0;
+    let mut one_u32: u32 = 1;
+    let mut zero_u32: u32 = 0;
+    let eb = u64::from(dtype.elem_bytes());
+    let mut lda_bytes = lda.saturating_mul(dtype.elem_bytes());
+    let mut ldb_bytes = ldb.saturating_mul(dtype.elem_bytes());
+    let mut sa_bytes = sa.saturating_mul(eb);
+    let mut sb_bytes = sb.saturating_mul(eb);
+    let mut params_20: [*mut c_void; 20] = [
+        (&mut d_a as *mut u64).cast(),
+        (&mut d_b as *mut u64).cast(),
+        (&mut d_c as *mut u64).cast(),
+        (&mut zero_ptr as *mut u64).cast(),
+        (&mut zero_ptr as *mut u64).cast(),
+        (&mut zero_ptr as *mut u64).cast(),
+        (&mut m as *mut u32).cast(),
+        (&mut one_u32 as *mut u32).cast(),
+        (&mut k as *mut u32).cast(),
+        (&mut lda_bytes as *mut u32).cast(),
+        (&mut ldb_bytes as *mut u32).cast(),
+        (&mut ldc as *mut u32).cast(),
+        (&mut alpha as *mut f32).cast(),
+        (&mut out_kind as *mut u32).cast(),
+        (&mut one_u32 as *mut u32).cast(),
+        (&mut zero_u32 as *mut u32).cast(),
+        (&mut sa_bytes as *mut u64).cast(),
+        (&mut sb_bytes as *mut u64).cast(),
+        (&mut sc as *mut u64).cast(),
+        (&mut zero_ptr as *mut u64).cast(),
+    ];
+    let rc = (api.cu_launch_kernel)(
+        fn_handle as CUfunction,
+        m.div_ceil(rows_per_wg),
+        1,
+        batch,
+        256,
+        1,
+        1,
+        0,
+        stream,
+        params_20.as_mut_ptr(),
+        core::ptr::null_mut(),
+    );
+    if rc == CUDA_SUCCESS {
+        Ok(())
+    } else {
+        Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
+    }
+}
+
+fn env_disable_sk_gemv() -> bool {
+    #[cfg(test)]
+    {
+        std::env::var("AMDA_DISABLE_SK_GEMV").as_deref() == Ok("1")
+    }
+    #[cfg(not(test))]
+    {
+        static DIS: OnceLock<bool> = OnceLock::new();
+        *DIS.get_or_init(|| std::env::var("AMDA_DISABLE_SK_GEMV").as_deref() == Ok("1"))
     }
 }
 
@@ -1893,6 +2211,23 @@ fn select_gemm_strategy(
                 "sk_256x256_fp8" if caps.has_sk_256x256_fp8 && m >= 1024 && n >= 1024 => {
                     return GemmStrategy::Swar256x256Fp8
                 }
+                "sk_persist_128x64"
+                    if caps.has_asm_persist_sk_128x64
+                        && batch.max(1) == 1
+                        && m.div_ceil(128).saturating_mul(n.div_ceil(64)) <= PERSIST_SK_MAX_TILES =>
+                {
+                    return GemmStrategy::AsmPersistSk128x64
+                }
+                "sk_persist_256x256"
+                    if caps.has_asm_persist_sk_256x256
+                        && batch.max(1) == 1
+                        && m >= 256
+                        && n >= 256
+                        && (16..=PERSIST_SK_MAX_TILES)
+                            .contains(&m.div_ceil(256).saturating_mul(n.div_ceil(256))) =>
+                {
+                    return GemmStrategy::AsmPersistSk256x256
+                }
                 "sk_256x224_fp8" if caps.has_sk_256x224_fp8 && m >= 1024 && n >= 1024 => {
                     return GemmStrategy::Swar256x224Fp8
                 }
@@ -1903,6 +2238,8 @@ fn select_gemm_strategy(
                 "256x128" if caps.has_asm_256x128 => return GemmStrategy::Asm256x128,
                 "128x128" if caps.has_asm_128 => return GemmStrategy::Asm128x128,
                 "128x64" if caps.has_asm_128x64 => return GemmStrategy::Asm128x64,
+                "sk_32x16" if caps.has_sk_32x16 => return GemmStrategy::Skinny32x16,
+                "sk_64x16" if caps.has_sk_64x16 => return GemmStrategy::Skinny64x16,
                 "64x64" if caps.has_asm_64x64 => return GemmStrategy::Asm64x64,
                 _ => {}
             }
@@ -1956,6 +2293,23 @@ fn select_gemm_strategy(
         }
         if caps.has_asm_128x64 && skinny_tiny {
             return GemmStrategy::Asm128x64;
+        }
+        let tiles_256_sq = u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(256)));
+        let tiles_256_224 = u64::from(m.div_ceil(256)).saturating_mul(u64::from(n.div_ceil(224)));
+        let underfilled_256 = tiles_256_sq * 100 < tiles_256_sq.div_ceil(cu) * cu * 88;
+        let underfilled_224 = tiles_256_224 * 100 < tiles_256_224.div_ceil(cu) * cu * 88;
+        let deep_wide =
+            tiles_256_sq >= 64 && k >= 6144 && (m >= 16384 || n >= 16384 || k >= 16384);
+        if caps.has_asm_persist_sk_256x256
+            && batch.max(1) == 1
+            && m >= 256
+            && n >= 256
+            && (16..=u64::from(PERSIST_SK_MAX_TILES)).contains(&tiles_256_sq)
+            && (tiles_256_sq > cu || deep_wide)
+            && underfilled_256
+            && underfilled_224
+        {
+            return GemmStrategy::AsmPersistSk256x256;
         }
         if skinny_large {
             // On 304 CUs (MI300X), prefer Asm256x128 when it fills >= 93.75% of CUs in 1 wave
@@ -2015,11 +2369,14 @@ fn select_gemm_strategy(
         {
             return GemmStrategy::Asm256x256;
         }
-        if caps.has_sk_256x224_fp8 && m >= 3072 && n >= 3072 {
+        if caps.has_sk_256x224_fp8 && m >= 1024 && n >= 1024 {
             return GemmStrategy::Swar256x224Fp8;
         }
-        if caps.has_sk_256x256_fp8 && m >= 3072 && n >= 3072 {
+        if caps.has_sk_256x256_fp8 && m >= 1024 && n >= 1024 {
             return GemmStrategy::Swar256x256Fp8;
+        }
+        if caps.has_sk_db_128x128_fp8 {
+            return GemmStrategy::Db128x128Fp8;
         }
         if caps.has_asm_256 && m >= 3072 && n >= 3072 {
             return GemmStrategy::Asm256x224;
@@ -2502,16 +2859,26 @@ impl FastKernels {
                     asm_db_128x96: dbk.k128x96,
                     asm_db_128x96_nn: dbk.k128x96_nn,
                     cdna_skinny_sk_module: skk.module,
+                    sk_32x16: skk.k32x16,
+                    sk_64x16: skk.k64x16,
                     sk_32x64: skk.k32x64,
                     sk_32x128: skk.k32x128,
                     sk_128x32: skk.k128x32,
                     sk_db_64x64: skk.k64x64,
                     sk_persist_128x64: skk.persist_128x64,
+                    sk_persist_256x256: skk.persist_256x256,
+                    sk_persist_256x256_nn: skk.persist_256x256_nn,
+                    sk_persist_256x256_fp8: skk.persist_256x256_fp8,
                     sk_db_128x128_fp8: skk.db_128x128_fp8,
                     sk_256x256_fp8: skk.swar_256x256_fp8,
                     sk_256x224_fp8: skk.swar_256x224_fp8,
                     sk_256x256_nn: skk.nn_256x256,
                     cdna4_pp_256x256: skk.cdna4_pp_256x256,
+                    sk_gemv_tn: skk.gemv_tn,
+                    sk_gemv_tn_r2: skk.gemv_tn_r2,
+                    sk_gemv_tn_r1: skk.gemv_tn_r1,
+                    sk_gemv_tn_k256: skk.gemv_tn_k256,
+                    sk_gemv_tn_k512: skk.gemv_tn_k512,
                 }
             }
             _ => {
@@ -2817,6 +3184,8 @@ impl FastKernels {
         };
         LoadedCdnaSkinnySkKernels {
             module: module as usize,
+            k32x16: [get(c"amda_sk_gemm_32x16_f16"), get(c"amda_sk_gemm_32x16_bf16")],
+            k64x16: [get(c"amda_sk_gemm_64x16_f16"), get(c"amda_sk_gemm_64x16_bf16")],
             k32x64: [get(c"amda_sk_gemm_32x64_f16"), get(c"amda_sk_gemm_32x64_bf16")],
             k32x128: [get(c"amda_sk_gemm_32x128_f16"), get(c"amda_sk_gemm_32x128_bf16")],
             k128x32: [get(c"amda_sk_gemm_128x32_f16"), get(c"amda_sk_gemm_128x32_bf16")],
@@ -2824,6 +3193,20 @@ impl FastKernels {
             persist_128x64: [
                 get(c"amda_sk_persist_128x64_f16"),
                 get(c"amda_sk_persist_128x64_bf16"),
+            ],
+            persist_256x256: [
+                get(c"amda_sk_persist_256x256_f16"),
+                get(c"amda_sk_persist_256x256_bf16"),
+            ],
+            persist_256x256_nn: [
+                get(c"amda_sk_persist_256x256_nn_f16"),
+                get(c"amda_sk_persist_256x256_nn_bf16"),
+            ],
+            persist_256x256_fp8: [
+                get(c"amda_sk_persist_256x256_e4m3_e4m3"),
+                get(c"amda_sk_persist_256x256_e4m3_e5m2"),
+                get(c"amda_sk_persist_256x256_e5m2_e4m3"),
+                get(c"amda_sk_persist_256x256_e5m2_e5m2"),
             ],
             db_128x128_fp8: [
                 get(c"amda_sk_db_128x128_e4m3_e4m3"),
@@ -2850,6 +3233,26 @@ impl FastKernels {
             cdna4_pp_256x256: [
                 get(c"amda_sk_cdna4_pp_256x256_f16"),
                 get(c"amda_sk_cdna4_pp_256x256_bf16"),
+            ],
+            gemv_tn: [
+                get(c"amda_sk_gemv_tn_f16"),
+                get(c"amda_sk_gemv_tn_bf16"),
+            ],
+            gemv_tn_r2: [
+                get(c"amda_sk_gemv_tn_r2_f16"),
+                get(c"amda_sk_gemv_tn_r2_bf16"),
+            ],
+            gemv_tn_r1: [
+                get(c"amda_sk_gemv_tn_r1_f16"),
+                get(c"amda_sk_gemv_tn_r1_bf16"),
+            ],
+            gemv_tn_k256: [
+                get(c"amda_sk_gemv_tn_k256_f16"),
+                get(c"amda_sk_gemv_tn_k256_bf16"),
+            ],
+            gemv_tn_k512: [
+                get(c"amda_sk_gemv_tn_k512_f16"),
+                get(c"amda_sk_gemv_tn_k512_bf16"),
             ],
         }
     }
@@ -2892,6 +3295,9 @@ struct HandleEntry {
     sk_ws_partials: u64,
     sk_ws_flags: u64,
     sk_ws_num_wgs: u32,
+    persist256_ws_partials: u64,
+    persist256_ws_flags: u64,
+    persist256_ws_num_wgs: u32,
     q4_ws_partials: u64,
     fa_ws_o: u64,
     fa_ws_o_bytes: usize,
@@ -3346,6 +3752,73 @@ fn ensure_streamk_workspace(
     entry.sk_ws_partials = p_ptr;
     entry.sk_ws_flags = f_ptr;
     entry.sk_ws_num_wgs = num_wgs;
+    Some((p_ptr, f_ptr, num_wgs))
+}
+
+fn ensure_persist_256x256_workspace(
+    handle_id: usize,
+    ext: &ExtendedCudaApi,
+    cu_count: u32,
+) -> Option<(u64, u64, u32)> {
+    {
+        let st = state().lock().expect("cublas state lock");
+        if let Some(entry) = st.handles.get(&handle_id) {
+            if entry.persist256_ws_num_wgs != 0
+                && entry.persist256_ws_partials != 0
+                && entry.persist256_ws_flags != 0
+            {
+                return Some((
+                    entry.persist256_ws_partials,
+                    entry.persist256_ws_flags,
+                    entry.persist256_ws_num_wgs,
+                ));
+            }
+        } else {
+            return None;
+        }
+    }
+    let alloc = ext.cu_mem_alloc?;
+    let free = ext.cu_mem_free?;
+    let memset32 = ext.cu_memset_d32?;
+    let num_wgs = cu_count.clamp(1, PERSIST_SK_256_MAX_WGS);
+    let partials_bytes = usize::try_from(num_wgs)
+        .ok()?
+        .checked_mul(2)?
+        .checked_mul(PERSIST_SK_256_PARTIAL_BYTES)?;
+    let flags_words = usize::try_from(num_wgs.max(PERSIST_SK_MAX_TILES)).ok()?;
+    let flags_bytes = flags_words * 4;
+    let mut p_ptr: CUdeviceptr = 0;
+    let mut f_ptr: CUdeviceptr = 0;
+    if alloc(&mut p_ptr, partials_bytes) != CUDA_SUCCESS {
+        return None;
+    }
+    if alloc(&mut f_ptr, flags_bytes) != CUDA_SUCCESS {
+        let _ = free(p_ptr);
+        return None;
+    }
+    if memset32(f_ptr, 0, flags_words) != CUDA_SUCCESS {
+        let _ = free(f_ptr);
+        let _ = free(p_ptr);
+        return None;
+    }
+    let mut st = state().lock().expect("cublas state lock");
+    let Some(entry) = st.handles.get_mut(&handle_id) else {
+        let _ = free(f_ptr);
+        let _ = free(p_ptr);
+        return None;
+    };
+    if entry.persist256_ws_num_wgs != 0 {
+        let _ = free(f_ptr);
+        let _ = free(p_ptr);
+        return Some((
+            entry.persist256_ws_partials,
+            entry.persist256_ws_flags,
+            entry.persist256_ws_num_wgs,
+        ));
+    }
+    entry.persist256_ws_partials = p_ptr;
+    entry.persist256_ws_flags = f_ptr;
+    entry.persist256_ws_num_wgs = num_wgs;
     Some((p_ptr, f_ptr, num_wgs))
 }
 
@@ -3916,6 +4389,8 @@ fn online_split_k_fits_ws(
         GemmStrategy::Asm128x128 | GemmStrategy::Db128x128Fp8 => Some((128, 128)),
         GemmStrategy::Asm128x64 => Some((128, 64)),
         GemmStrategy::Asm64x64 | GemmStrategy::Db64x64 => Some((64, 64)),
+        GemmStrategy::Skinny32x16 => Some((32, 16)),
+        GemmStrategy::Skinny64x16 => Some((64, 16)),
         GemmStrategy::Skinny32x64 => Some((32, 64)),
         GemmStrategy::Skinny32x128 => Some((32, 128)),
         GemmStrategy::Skinny128x32 => Some((128, 32)),
@@ -4305,10 +4780,10 @@ fn dispatch_gemm(
     k: c_int,
     alpha: f32,
     a_ptr: *const c_void,
-    lda: c_int,
+    mut lda: c_int,
     stride_a: c_longlong,
     b_ptr: *const c_void,
-    ldb: c_int,
+    mut ldb: c_int,
     stride_b: c_longlong,
     beta: f32,
     c_ptr: *mut c_void,
@@ -4346,7 +4821,19 @@ fn dispatch_gemm(
     let mut arg_k = k as u32;
     let mut arg_lda = lda as u32;
     let mut arg_ldb = ldb as u32;
-    let mut arg_ldc = ldc as u32;
+    let arg_ldc = ldc as u32;
+    canonicalize_unit_vector_layout(
+        m as u32,
+        n as u32,
+        k as u32,
+        &mut ta_flag,
+        &mut arg_lda,
+        &mut tb_flag,
+        &mut arg_ldb,
+    );
+    lda = arg_lda as c_int;
+    ldb = arg_ldb as c_int;
+    let mut arg_ldc = arg_ldc;
     let mut arg_sa = stride_a as u64;
     let mut arg_sb = stride_b as u64;
     let mut arg_sc = stride_c as u64;
@@ -4826,6 +5313,41 @@ fn dispatch_gemm(
         let strat = choice.strategy;
         let is_nn = ta_flag == 0 && tb_flag == 0;
         let arch = AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8);
+        if strat == GemmStrategy::AsmPersistSk256x256 {
+            let (dt, out_kind) = asm_prec.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+            let fn_handle = if is_nn {
+                fast.sk_persist_256x256_nn[dt as usize]
+            } else {
+                fast.sk_persist_256x256[dt as usize]
+            };
+            let p_ws = ensure_persist_256x256_workspace(ctx.handle_id, ext, cu_count);
+            return launch_asm_persist_sk_256x256_kernel(
+                api,
+                stream as CUstream,
+                fn_handle,
+                dt,
+                kernels.is_fnuz_fp8,
+                d_a as u64,
+                d_b as u64,
+                c_dst,
+                0,
+                0,
+                arg_m,
+                arg_n,
+                arg_k,
+                arg_lda,
+                arg_ldb,
+                arg_ldc,
+                arg_sa,
+                arg_sb,
+                arg_sc,
+                alpha,
+                out_kind,
+                0,
+                cu_count,
+                p_ws,
+            );
+        }
         if strat == GemmStrategy::AsmPersistSk128x64 {
             let (dt, out_kind) = asm_prec.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
             let fn_handle = fast.sk_persist_128x64[dt as usize];
@@ -4856,6 +5378,12 @@ fn dispatch_gemm(
             );
         }
         if let Some((shape, fn_handle, bk_ov, wgs_ov, thr_ov, bm_ov, bn_ov)) = match strat {
+            GemmStrategy::Skinny32x16 => asm_prec.map(|(dt, _)| {
+                (AsmShapeIdx::S64x64, fast.sk_32x16[dt as usize], Some(128), Some(5), Some(128), Some(32), Some(16))
+            }),
+            GemmStrategy::Skinny64x16 => asm_prec.map(|(dt, _)| {
+                (AsmShapeIdx::S64x64, fast.sk_64x16[dt as usize], Some(128), Some(3), Some(128), Some(64), Some(16))
+            }),
             GemmStrategy::Skinny32x64 => asm_prec.map(|(dt, _)| {
                 (AsmShapeIdx::S64x64, fast.sk_32x64[dt as usize], Some(128), Some(2), Some(256), Some(32), Some(64))
             }),
@@ -5285,7 +5813,85 @@ fn dispatch_gemm(
             Err(CublasStatusT::CUBLAS_STATUS_EXECUTION_FAILED)
         };
     }
+    if ta_flag == 1
+        && tb_flag == 0
+        && (m as u32) == 1
+        && (n as u32) > 1
+        && (ldc as u32) == 1
+        && beta == 0.0
+        && (k as u32) >= 8
+        && (k as u32).is_multiple_of(8)
+        && (ldb as u32).is_multiple_of(8)
+        && ((d_a as u64) & 15) == 0
+        && ((d_b as u64) & 15) == 0
+        && !env_disable_sk_gemv()
+    {
+        if let Some((dt, out_kind)) = asm_prec {
+            let (gv_fn, rows_per_wg) =
+                select_asm_gemv_tn(&fast, dt, arg_n, arg_k, kernels.cu_count);
+            if gv_fn != 0 {
+                return launch_asm_gemv_tn_kernel(
+                    api,
+                    stream as CUstream,
+                    gv_fn,
+                    rows_per_wg,
+                    dt,
+                    d_b as u64,
+                    d_a as u64,
+                    d_c as u64,
+                    arg_n,
+                    arg_k,
+                    arg_ldb,
+                    arg_lda,
+                    arg_n,
+                    arg_sb,
+                    arg_sa,
+                    arg_sc,
+                    alpha,
+                    out_kind,
+                    gz,
+                );
+            }
+        }
+    }
     if ta_flag == 1 && tb_flag == 0 && (n as u32) <= fast_kernels::GEMV_MAX_N {
+        if (n as u32) == 1
+            && beta == 0.0
+            && (k as u32) >= 8
+            && (k as u32).is_multiple_of(8)
+            && (lda as u32).is_multiple_of(8)
+            && ((d_a as u64) & 15) == 0
+            && ((d_b as u64) & 15) == 0
+            && !env_disable_sk_gemv()
+        {
+            if let Some((dt, out_kind)) = asm_prec {
+                let (gv_fn, rows_per_wg) =
+                    select_asm_gemv_tn(&fast, dt, arg_m, arg_k, kernels.cu_count);
+                if gv_fn != 0 {
+                    return launch_asm_gemv_tn_kernel(
+                        api,
+                        stream as CUstream,
+                        gv_fn,
+                        rows_per_wg,
+                        dt,
+                        d_a as u64,
+                        d_b as u64,
+                        d_c as u64,
+                        arg_m,
+                        arg_k,
+                        arg_lda,
+                        arg_ldb,
+                        arg_ldc,
+                        arg_sa,
+                        arg_sb,
+                        arg_sc,
+                        alpha,
+                        out_kind,
+                        gz,
+                    );
+                }
+            }
+        }
         let tile_gv = match prec {
             GemmPrecision::F32 => 0,
             GemmPrecision::F16 { .. } => fast.tile_gemv_tn_f16,
@@ -5673,6 +6279,10 @@ fn dispatch_gemm(
         AsmDtypeIdx::Bf16 => Some(1usize),
         _ => None,
     });
+    let has_sk_32x16 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
+        && di_opt.is_some_and(|di| fast.sk_32x16[di] != 0);
+    let has_sk_64x16 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
+        && di_opt.is_some_and(|di| fast.sk_64x16[di] != 0);
     let has_sk_32x64 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
         && di_opt.is_some_and(|di| fast.sk_32x64[di] != 0);
     let has_sk_32x128 = is_tn_f16_bf16 && base_tn_align_ok && arg_k >= 64 && arg_k.is_multiple_of(64)
@@ -5684,6 +6294,18 @@ fn dispatch_gemm(
     let has_asm_persist_sk_128x64 = is_tn_f16_bf16 && base_tn_align_ok && gz == 1
         && arg_k >= 64 && arg_k.is_multiple_of(64)
         && di_opt.is_some_and(|di| fast.sk_persist_128x64[di] != 0);
+    let has_asm_persist_sk_256x256 = allow_asm
+        && gz == 1
+        && arg_k >= 1024
+        && arg_k.is_multiple_of(64)
+        && ((is_tn_f16_bf16 && base_tn_align_ok) || (is_nn_f16_bf16 && has_asm_256x256))
+        && di_opt.is_some_and(|di| {
+            if is_nn_f16_bf16 {
+                fast.sk_persist_256x256_nn[di] != 0
+            } else {
+                fast.sk_persist_256x256[di] != 0
+            }
+        });
     let has_db_128x112 = allow_asm && (is_tn_f16_bf16 || is_nn_f16_bf16) && gz == 1
         && has_asm_128 && di_opt.is_some_and(|di| if is_nn_f16_bf16 { fast.asm_db_128x112_nn[di] } else { fast.asm_db_128x112[di] } != 0);
     let has_db_256x160 = allow_asm && (is_tn_f16_bf16 || is_nn_f16_bf16) && gz == 1
@@ -5700,6 +6322,8 @@ fn dispatch_gemm(
         || has_asm_128
         || has_asm_128x64
         || has_asm_64x64
+        || has_sk_32x16
+        || has_sk_64x16
         || has_sk_32x64
         || has_sk_32x128
         || has_sk_128x32
@@ -5727,11 +6351,14 @@ fn dispatch_gemm(
         has_asm_128,
         has_asm_128x64,
         has_asm_64x64,
+        has_sk_32x16,
+        has_sk_64x16,
         has_sk_32x64,
         has_sk_32x128,
         has_sk_128x32,
         has_sk_db_64x64,
         has_asm_persist_sk_128x64: has_asm_persist_sk_128x64 && sk_ws.is_some(),
+        has_asm_persist_sk_256x256,
         has_db_128x112,
         has_db_256x160,
         has_db_128x96,
@@ -5819,6 +6446,9 @@ pub extern "C" fn cublasCreate_v2(handle: *mut CublasHandleT) -> CublasStatusT {
                 sk_ws_partials: 0,
                 sk_ws_flags: 0,
                 sk_ws_num_wgs: 0,
+                persist256_ws_partials: 0,
+                persist256_ws_flags: 0,
+                persist256_ws_num_wgs: 0,
                 q4_ws_partials: 0,
                 fa_ws_o: 0,
                 fa_ws_o_bytes: 0,
@@ -5855,6 +6485,12 @@ pub extern "C" fn cublasDestroy_v2(handle: CublasHandleT) -> CublasStatusT {
             }
             if entry.sk_ws_flags != 0 {
                 let _ = free(entry.sk_ws_flags as CUdeviceptr);
+            }
+            if entry.persist256_ws_partials != 0 {
+                let _ = free(entry.persist256_ws_partials as CUdeviceptr);
+            }
+            if entry.persist256_ws_flags != 0 {
+                let _ = free(entry.persist256_ws_flags as CUdeviceptr);
             }
             if entry.q4_ws_partials != 0 {
                 let _ = free(entry.q4_ws_partials as CUdeviceptr);
@@ -5994,9 +6630,9 @@ pub extern "C" fn cublasGetProperty(type_: c_int, value: *mut c_int) -> CublasSt
             return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE);
         }
         let v = match type_ {
-            0 => CUBLAS_VERSION / 1000,
-            1 => (CUBLAS_VERSION % 1000) / 10,
-            2 => CUBLAS_VERSION % 10,
+            0 => CUBLAS_VERSION / 10_000,
+            1 => (CUBLAS_VERSION / 100) % 100,
+            2 => CUBLAS_VERSION % 100,
             _ => return Err(CublasStatusT::CUBLAS_STATUS_INVALID_VALUE),
         };
         unsafe {
@@ -8876,6 +9512,7 @@ fn dispatch_gemm_lt(
     let mut sc = args.stride_c as u64;
     let mut ta: u32 = u32::from(!matches!(args.transa, CublasOperationT::CUBLAS_OP_N));
     let mut tb: u32 = u32::from(!matches!(args.transb, CublasOperationT::CUBLAS_OP_N));
+    canonicalize_unit_vector_layout(m, n, k, &mut ta, &mut lda, &mut tb, &mut ldb);
     let mut alpha = args.alpha;
     let mut beta = args.beta;
     let mut out_kind = args.out_kind;
@@ -8906,6 +9543,94 @@ fn dispatch_gemm_lt(
         _ => None,
     };
     let allow_asm = env_cublas_asm_allowed();
+    if n == 1
+        && ta == 1
+        && tb == 0
+        && beta == 0.0
+        && bias == 0
+        && (flags & 0xFF) == 0
+        && a_scale == 0
+        && b_scale == 0
+        && k >= 8
+        && k.is_multiple_of(8)
+        && lda.is_multiple_of(8)
+        && ((d_a as u64) & 15) == 0
+        && ((d_b as u64) & 15) == 0
+        && !env_disable_sk_gemv()
+    {
+        if let Some(dt @ (AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16)) = asm_dt {
+            let (gv_fn, rows_per_wg) =
+                select_asm_gemv_tn(&kernels.fast, dt, m, k, kernels.cu_count);
+            if gv_fn != 0 {
+                return launch_asm_gemv_tn_kernel(
+                    api,
+                    stream as CUstream,
+                    gv_fn,
+                    rows_per_wg,
+                    dt,
+                    d_a as u64,
+                    d_b as u64,
+                    d_c as u64,
+                    m,
+                    k,
+                    lda,
+                    ldb,
+                    ldc,
+                    sa,
+                    sb,
+                    sc,
+                    alpha,
+                    out_kind,
+                    args.batch_count as u32,
+                );
+            }
+        }
+    }
+    if m == 1
+        && n > 1
+        && ldc == 1
+        && ta == 1
+        && tb == 0
+        && beta == 0.0
+        && bias == 0
+        && (flags & 0xFF) == 0
+        && a_scale == 0
+        && b_scale == 0
+        && k >= 8
+        && k.is_multiple_of(8)
+        && ldb.is_multiple_of(8)
+        && ((d_a as u64) & 15) == 0
+        && ((d_b as u64) & 15) == 0
+        && !env_disable_sk_gemv()
+    {
+        if let Some(dt @ (AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16)) = asm_dt {
+            let (gv_fn, rows_per_wg) =
+                select_asm_gemv_tn(&kernels.fast, dt, n, k, kernels.cu_count);
+            if gv_fn != 0 {
+                return launch_asm_gemv_tn_kernel(
+                    api,
+                    stream as CUstream,
+                    gv_fn,
+                    rows_per_wg,
+                    dt,
+                    d_b as u64,
+                    d_a as u64,
+                    d_c as u64,
+                    n,
+                    k,
+                    ldb,
+                    lda,
+                    n,
+                    sb,
+                    sa,
+                    sc,
+                    alpha,
+                    out_kind,
+                    args.batch_count as u32,
+                );
+            }
+        }
+    }
     if matches!(asm_dt, Some(AsmDtypeIdx::F16 | AsmDtypeIdx::Bf16)) {
         if let Some(dt) = asm_dt {
             let has_any_asm_dt =
@@ -9099,6 +9824,10 @@ fn dispatch_gemm_lt(
             flags,
             args.batch_count as u32,
         );
+    let has_sk_32x16 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
+        && di_lt_opt.is_some_and(|di| kernels.fast.sk_32x16[di] != 0);
+    let has_sk_64x16 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
+        && di_lt_opt.is_some_and(|di| kernels.fast.sk_64x16[di] != 0);
     let has_sk_32x64 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
         && di_lt_opt.is_some_and(|di| kernels.fast.sk_32x64[di] != 0);
     let has_sk_32x128 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && k >= 64 && k.is_multiple_of(64)
@@ -9110,6 +9839,25 @@ fn dispatch_gemm_lt(
     let has_asm_persist_sk_128x64 = is_tn_lt_f16_bf16 && base_lt_tn_align_ok && args.batch_count == 1
         && k >= 64 && k.is_multiple_of(64)
         && di_lt_opt.is_some_and(|di| kernels.fast.sk_persist_128x64[di] != 0);
+    let has_asm_persist_sk_256x256 = allow_asm
+        && args.batch_count == 1
+        && ((is_tn_lt_f16_bf16
+            && base_lt_tn_align_ok
+            && k >= 1024
+            && k.is_multiple_of(64)
+            && di_lt_opt.is_some_and(|di| kernels.fast.sk_persist_256x256[di] != 0))
+            || (is_nn_lt_f16_bf16
+                && has_asm_256x256
+                && k >= 1024
+                && k.is_multiple_of(64)
+                && di_lt_opt.is_some_and(|di| kernels.fast.sk_persist_256x256_nn[di] != 0))
+            || (is_fp8
+                && ta == 1
+                && tb == 0
+                && base_lt_tn_align_ok
+                && k >= 2048
+                && k.is_multiple_of(128)
+                && fp8_lt_idx.is_some_and(|fi| kernels.fast.sk_persist_256x256_fp8[fi] != 0)));
     let has_db_128x112 = allow_asm && (is_tn_lt_f16_bf16 || is_nn_lt_f16_bf16) && args.batch_count == 1
         && has_asm_128 && di_lt_opt.is_some_and(|di| if is_nn_lt_f16_bf16 { kernels.fast.asm_db_128x112_nn[di] } else { kernels.fast.asm_db_128x112[di] } != 0);
     let has_db_256x160 = allow_asm && (is_tn_lt_f16_bf16 || is_nn_lt_f16_bf16) && args.batch_count == 1
@@ -9137,6 +9885,8 @@ fn dispatch_gemm_lt(
         || has_asm_128
         || has_asm_128x64
         || has_asm_64x64
+        || has_sk_32x16
+        || has_sk_64x16
         || has_sk_32x64
         || has_sk_32x128
         || has_sk_128x32
@@ -9166,11 +9916,14 @@ fn dispatch_gemm_lt(
         has_asm_128,
         has_asm_128x64,
         has_asm_64x64,
+        has_sk_32x16,
+        has_sk_64x16,
         has_sk_32x64,
         has_sk_32x128,
         has_sk_128x32,
         has_sk_db_64x64,
         has_asm_persist_sk_128x64: has_asm_persist_sk_128x64 && sk_ws.is_some(),
+        has_asm_persist_sk_256x256,
         has_db_128x112,
         has_db_256x160,
         has_db_128x96,
@@ -9219,6 +9972,44 @@ fn dispatch_gemm_lt(
         let dt_opt = asm_dt;
         let arch = AsmArch::from_isa(kernels.isa_tag, kernels.is_fnuz_fp8);
         let is_nn = ta == 0 && tb == 0;
+        if strat == GemmStrategy::AsmPersistSk256x256 {
+            let dt = dt_opt.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+            let fn_handle = if dt.is_fp8() {
+                let fi = fp8_lt_idx.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
+                kernels.fast.sk_persist_256x256_fp8[fi]
+            } else if is_nn {
+                kernels.fast.sk_persist_256x256_nn[dt as usize]
+            } else {
+                kernels.fast.sk_persist_256x256[dt as usize]
+            };
+            let p_ws = ensure_persist_256x256_workspace(handle as usize, ext, cu_count);
+            return launch_asm_persist_sk_256x256_kernel(
+                api,
+                stream as CUstream,
+                fn_handle,
+                dt,
+                kernels.is_fnuz_fp8,
+                d_a as u64,
+                d_b as u64,
+                c_dst,
+                a_scale,
+                b_scale,
+                m,
+                n,
+                k,
+                lda,
+                ldb,
+                ldc,
+                sa,
+                sb,
+                sc,
+                alpha,
+                out_kind,
+                flags,
+                cu_count,
+                p_ws,
+            );
+        }
         if strat == GemmStrategy::AsmPersistSk128x64 {
             let dt = dt_opt.ok_or(CublasStatusT::CUBLAS_STATUS_NOT_SUPPORTED)?;
             let fn_handle = kernels.fast.sk_persist_128x64[dt as usize];
@@ -9249,6 +10040,12 @@ fn dispatch_gemm_lt(
             );
         }
         if let Some((shape, fn_handle, bk_ov, wgs_ov, thr_ov, bm_ov, bn_ov)) = match strat {
+            GemmStrategy::Skinny32x16 => dt_opt.map(|dt| {
+                (AsmShapeIdx::S64x64, kernels.fast.sk_32x16[dt as usize], Some(128), Some(5), Some(128), Some(32), Some(16))
+            }),
+            GemmStrategy::Skinny64x16 => dt_opt.map(|dt| {
+                (AsmShapeIdx::S64x64, kernels.fast.sk_64x16[dt as usize], Some(128), Some(3), Some(128), Some(64), Some(16))
+            }),
             GemmStrategy::Skinny32x64 => dt_opt.map(|dt| {
                 (AsmShapeIdx::S64x64, kernels.fast.sk_32x64[dt as usize], Some(128), Some(2), Some(256), Some(32), Some(64))
             }),
@@ -9353,11 +10150,14 @@ fn dispatch_gemm_lt(
             | GemmStrategy::Asm128x128
             | GemmStrategy::Asm128x64
             | GemmStrategy::Asm64x64
+            | GemmStrategy::Skinny32x16
+            | GemmStrategy::Skinny64x16
             | GemmStrategy::Skinny32x64
             | GemmStrategy::Skinny32x128
             | GemmStrategy::Skinny128x32
             | GemmStrategy::Db64x64
             | GemmStrategy::AsmPersistSk128x64
+            | GemmStrategy::AsmPersistSk256x256
             | GemmStrategy::Db128x112
             | GemmStrategy::Db256x160
             | GemmStrategy::Db128x96
@@ -10652,7 +11452,8 @@ pub(crate) mod tests {
             cublasGetProperty(2, &mut patch),
             CublasStatusT::CUBLAS_STATUS_SUCCESS
         );
-        assert_eq!(major * 1000 + minor * 10 + patch, CUBLAS_VERSION);
+        assert_eq!(major * 10_000 + minor * 100 + patch, CUBLAS_VERSION);
+        const { assert!(CUBLAS_VERSION >= 120_100) };
         assert_eq!((major, minor, patch), (13, 5, 0));
 
         let mut v = 0;
@@ -13826,6 +14627,47 @@ pub(crate) mod tests {
             CublasStatusT::CUBLAS_STATUS_SUCCESS
         );
         assert_eq!(algo.data[0], 1);
+        let mut sz: usize = 0;
+        assert_eq!(
+            cublasLtMatmulAlgoCapGetAttribute(&algo, 13, core::ptr::null_mut(), 0, &mut sz),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(sz, 8);
+        let mut num_flags: u64 = 0;
+        assert_eq!(
+            cublasLtMatmulAlgoCapGetAttribute(
+                &algo,
+                13,
+                (&mut num_flags as *mut u64).cast(),
+                8,
+                &mut sz
+            ),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(num_flags, u64::MAX);
+        for (attr, expected) in [(0, 1u32), (10, 0xFFFFu32), (14, 16u32)] {
+            let mut val: u32 = 0;
+            assert_eq!(
+                cublasLtMatmulAlgoCapGetAttribute(
+                    &algo,
+                    attr,
+                    (&mut val as *mut u32).cast(),
+                    4,
+                    &mut sz
+                ),
+                CublasStatusT::CUBLAS_STATUS_SUCCESS
+            );
+            assert_eq!(sz, 4);
+            assert_eq!(val, expected);
+        }
+        let mut algo_ids = [0i32; 4];
+        let mut ret_cnt: c_int = 0;
+        assert_eq!(
+            cublasLtMatmulAlgoGetIds(lt, 68, 0, 28, 28, 14, 14, 4, algo_ids.as_mut_ptr(), &mut ret_cnt),
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(ret_cnt, 1);
+        assert_eq!(algo_ids[0], 1);
         assert_eq!(cublasLtMatmulDescDestroy(mdesc), CublasStatusT::CUBLAS_STATUS_SUCCESS);
         assert_eq!(cublasLtDestroy(lt), CublasStatusT::CUBLAS_STATUS_SUCCESS);
         assert_eq!(cublasDestroy_v2(handle), CublasStatusT::CUBLAS_STATUS_SUCCESS);
@@ -17486,11 +18328,114 @@ pub(crate) mod tests {
         );
         assert_eq!(got_post, 16);
         assert_eq!(&got_eids[0..4], &[0, 2, 2, 3]);
-        assert_eq!(&got_sorted[0..4], &[1, 4, 8, 8]);
-        assert_eq!(&got_sorted[4..12], &[0, 2, 3, 5, 6, 8, 8, 8]);
-        assert_eq!(&got_sorted[12..16], &[7, 8, 8, 8]);
+        let mut b0 = got_sorted[0..2].to_vec();
+        b0.sort_unstable();
+        assert_eq!(b0, vec![1, 4]);
+        assert_eq!(&got_sorted[2..4], &[8, 8]);
+        let mut b2 = got_sorted[4..9].to_vec();
+        b2.sort_unstable();
+        assert_eq!(b2, vec![0, 2, 3, 5, 6]);
+        assert_eq!(&got_sorted[9..12], &[8, 8, 8]);
+        assert_eq!(&got_sorted[12..13], &[7]);
+        assert_eq!(&got_sorted[13..16], &[8, 8, 8]);
         assert_eq!(&got_sorted[16..20], &[8, 8, 8, 8]);
         for p in [d_tids, d_sorted, d_exp_ids, d_post_pad] {
+            let _ = cudaFree(p);
+        }
+
+        // 3b. Parallel LDS-atomic `moe_align_block_size` with 1024 tokens, 256 experts, bs=64,
+        // and masked `-1` entries.
+        let numel_lg: usize = 1024;
+        let ne_lg: usize = 256;
+        let bs_lg: usize = 64;
+        let max_pad_lg = numel_lg + ne_lg * bs_lg;
+        let h_tids_lg: Vec<i32> = (0..numel_lg)
+            .map(|i| if i % 17 == 0 { -1 } else { ((i * 37 + 13) % ne_lg) as i32 })
+            .collect();
+        let d_tids_lg = upload(unsafe {
+            core::slice::from_raw_parts(h_tids_lg.as_ptr().cast::<u8>(), numel_lg * 4)
+        });
+        let d_sorted_lg = upload(&vec![0u8; max_pad_lg * 4]);
+        let d_eids_lg = upload(&vec![0xFFu8; (max_pad_lg / bs_lg) * 4]);
+        let d_post_lg = upload(&[0u8; 4]);
+        assert_eq!(
+            unsafe {
+                amda_wheel_moe_align_block_size(
+                    d_tids_lg.cast(),
+                    ne_lg as c_int,
+                    bs_lg as c_int,
+                    d_sorted_lg.cast(),
+                    d_eids_lg.cast(),
+                    d_post_lg.cast(),
+                    numel_lg as c_int,
+                    max_pad_lg as c_int,
+                    stream.cast(),
+                )
+            },
+            CublasStatusT::CUBLAS_STATUS_SUCCESS
+        );
+        assert_eq!(amda_cuda::cudaStreamSynchronize(stream), CudaErrorT::CudaSuccess);
+        let mut got_sorted_lg = vec![0i32; max_pad_lg];
+        let mut got_eids_lg = vec![0i32; max_pad_lg / bs_lg];
+        let mut got_post_lg = 0i32;
+        assert_eq!(
+            cudaMemcpy(
+                got_sorted_lg.as_mut_ptr().cast(),
+                d_sorted_lg,
+                max_pad_lg * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                got_eids_lg.as_mut_ptr().cast(),
+                d_eids_lg,
+                got_eids_lg.len() * 4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        assert_eq!(
+            cudaMemcpy(
+                (&mut got_post_lg as *mut i32).cast(),
+                d_post_lg,
+                4,
+                CudaMemcpyKind::DeviceToHost
+            ),
+            CudaErrorT::CudaSuccess
+        );
+        let mut exp_buckets: Vec<Vec<i32>> = vec![Vec::new(); ne_lg];
+        for (i, &eid) in h_tids_lg.iter().enumerate() {
+            if eid >= 0 {
+                exp_buckets[eid as usize].push(i as i32);
+            }
+        }
+        let mut cursor = 0usize;
+        for (e, mut exp_toks) in exp_buckets.into_iter().enumerate() {
+            if exp_toks.is_empty() {
+                continue;
+            }
+            let padded = exp_toks.len().div_ceil(bs_lg) * bs_lg;
+            let blk0 = cursor / bs_lg;
+            let blk1 = (cursor + padded) / bs_lg;
+            for &eid_val in &got_eids_lg[blk0..blk1] {
+                assert_eq!(eid_val, e as i32);
+            }
+            let mut got_toks = got_sorted_lg[cursor..cursor + exp_toks.len()].to_vec();
+            got_toks.sort_unstable();
+            exp_toks.sort_unstable();
+            assert_eq!(got_toks, exp_toks, "mismatch for expert {e}");
+            for &pad_v in &got_sorted_lg[cursor + exp_toks.len()..cursor + padded] {
+                assert_eq!(pad_v, numel_lg as i32);
+            }
+            cursor += padded;
+        }
+        assert_eq!(got_post_lg as usize, cursor);
+        for &tail_v in &got_sorted_lg[cursor..max_pad_lg] {
+            assert_eq!(tail_v, numel_lg as i32);
+        }
+        for p in [d_tids_lg, d_sorted_lg, d_eids_lg, d_post_lg] {
             let _ = cudaFree(p);
         }
 
@@ -18045,6 +18990,48 @@ pub(crate) mod tests {
         assert!(online_split_k_fits_ws(GemmStrategy::Asm256x256, 4096, 4096, 4096, 3, 1));
         assert!(online_split_k_fits_ws(GemmStrategy::Swar256x256Fp8, 4096, 4096, 4096, 3, 1));
         assert!(online_split_k_fits_ws(GemmStrategy::Swar256x224Fp8, 4096, 4096, 4096, 3, 1));
+    }
+
+    #[test]
+    fn canonicalize_unit_vector_layout_rewrites_contiguous_1d_operands() {
+        let (mut ta, mut lda, mut tb, mut ldb) = (0u32, 1u32, 0u32, 2048u32);
+        canonicalize_unit_vector_layout(1, 1, 2048, &mut ta, &mut lda, &mut tb, &mut ldb);
+        assert_eq!((ta, lda, tb, ldb), (1, 2048, 0, 2048));
+
+        let (mut ta, mut lda, mut tb, mut ldb) = (1u32, 2048u32, 1u32, 1u32);
+        canonicalize_unit_vector_layout(4, 1, 2048, &mut ta, &mut lda, &mut tb, &mut ldb);
+        assert_eq!((ta, lda, tb, ldb), (1, 2048, 0, 2048));
+
+        let (mut ta, mut lda, mut tb, mut ldb) = (0u32, 2u32, 1u32, 2u32);
+        canonicalize_unit_vector_layout(2, 2, 2048, &mut ta, &mut lda, &mut tb, &mut ldb);
+        assert_eq!((ta, lda, tb, ldb), (0, 2, 1, 2));
+    }
+
+    #[test]
+    fn select_asm_gemv_tn_uses_r1_up_to_cu_count() {
+        let mut fast = FastKernels::default();
+        let di = AsmDtypeIdx::Bf16 as usize;
+        fast.sk_gemv_tn_r1[di] = 101;
+        fast.sk_gemv_tn_r2[di] = 202;
+        fast.sk_gemv_tn[di] = 404;
+
+        for m in [1, 8, 256, 272, 304] {
+            assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, m, 8192, 304), (101, 1));
+        }
+        for m in [305, 512, 8192, 248320] {
+            assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, m, 2048, 304), (202, 2));
+        }
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 8192, 256, 304), (404, 4));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 2048, 512, 304), (202, 2));
+        fast.sk_gemv_tn_k256[di] = 3232;
+        fast.sk_gemv_tn_k512[di] = 1616;
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 8192, 256, 304), (3232, 32));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 2048, 512, 304), (1616, 16));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 272, 256, 304), (101, 1));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 248320, 2048, 304), (202, 2));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 272, 8192, 304), (101, 1));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 8, 2048, 0), (101, 1));
+        assert_eq!(select_asm_gemv_tn(&fast, AsmDtypeIdx::Bf16, 16, 2048, 0), (202, 2));
     }
 }
 

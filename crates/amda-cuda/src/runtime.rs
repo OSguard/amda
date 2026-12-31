@@ -47,7 +47,7 @@ use amda_runtime::{trace_enabled, trace_log, Context};
 use core::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::alloc::{alloc_zeroed, dealloc, Layout};
 use std::cell::{Cell, RefCell};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
@@ -73,22 +73,22 @@ pub(crate) struct ManagedAllocEntry {
     pub ctx_weak: Weak<Context>,
 }
 
-static PINNED_HOST_ALLOCS: OnceLock<Mutex<HashMap<usize, PinnedHostEntry>>> = OnceLock::new();
-static REGISTERED_HOST_RANGES: OnceLock<Mutex<HashMap<usize, RegisteredHostEntry>>> =
+static PINNED_HOST_ALLOCS: OnceLock<Mutex<BTreeMap<usize, PinnedHostEntry>>> = OnceLock::new();
+static REGISTERED_HOST_RANGES: OnceLock<Mutex<BTreeMap<usize, RegisteredHostEntry>>> =
     OnceLock::new();
-static MANAGED_DEVICE_RANGES: OnceLock<Mutex<HashMap<u64, ManagedAllocEntry>>> = OnceLock::new();
+static MANAGED_DEVICE_RANGES: OnceLock<Mutex<BTreeMap<u64, ManagedAllocEntry>>> = OnceLock::new();
 static DEVICE_FLAGS: OnceLock<Mutex<HashMap<usize, c_uint>>> = OnceLock::new();
 
-fn pinned_host_allocs() -> &'static Mutex<HashMap<usize, PinnedHostEntry>> {
-    PINNED_HOST_ALLOCS.get_or_init(|| Mutex::new(HashMap::new()))
+fn pinned_host_allocs() -> &'static Mutex<BTreeMap<usize, PinnedHostEntry>> {
+    PINNED_HOST_ALLOCS.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn registered_host_ranges() -> &'static Mutex<HashMap<usize, RegisteredHostEntry>> {
-    REGISTERED_HOST_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
+fn registered_host_ranges() -> &'static Mutex<BTreeMap<usize, RegisteredHostEntry>> {
+    REGISTERED_HOST_RANGES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
-fn managed_device_ranges() -> &'static Mutex<HashMap<u64, ManagedAllocEntry>> {
-    MANAGED_DEVICE_RANGES.get_or_init(|| Mutex::new(HashMap::new()))
+fn managed_device_ranges() -> &'static Mutex<BTreeMap<u64, ManagedAllocEntry>> {
+    MANAGED_DEVICE_RANGES.get_or_init(|| Mutex::new(BTreeMap::new()))
 }
 
 fn device_flags_map() -> &'static Mutex<HashMap<usize, c_uint>> {
@@ -105,20 +105,25 @@ pub(crate) fn resolve_pinned_host_attributes(
     }
     if let Some(lock) = PINNED_HOST_ALLOCS.get() {
         if let Ok(mut map) = lock.lock() {
-            for (&base, entry) in map.iter_mut() {
-                if addr >= base && addr < base.saturating_add(entry.req_size) {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if addr < base.saturating_add(entry.req_size) {
                     let off = addr - base;
-                    let gpu_base = find_or_map_userptr(ctx, base, entry.alloc_size, &mut entry.mappings)
-                        .unwrap_or(base as u64);
+                    let gpu_base =
+                        find_or_map_userptr(ctx, base, entry.alloc_size, &mut entry.mappings)
+                            .unwrap_or(base as u64);
                     return Some((addr as *mut c_void, (gpu_base + off as u64) as *mut c_void));
                 }
+            }
+            let u = addr as u64;
+            for (&base, entry) in map.iter() {
                 for (w, gpu_base) in &entry.mappings {
-                    if w.strong_count() > 0 {
-                        let u = addr as u64;
-                        if u >= *gpu_base && u < gpu_base.saturating_add(entry.req_size as u64) {
-                            let off = (u - *gpu_base) as usize;
-                            return Some(((base + off) as *mut c_void, addr as *mut c_void));
-                        }
+                    if w.strong_count() > 0
+                        && *gpu_base != base as u64
+                        && u >= *gpu_base
+                        && u < gpu_base.saturating_add(entry.req_size as u64)
+                    {
+                        let off = (u - *gpu_base) as usize;
+                        return Some(((base + off) as *mut c_void, addr as *mut c_void));
                     }
                 }
             }
@@ -126,21 +131,67 @@ pub(crate) fn resolve_pinned_host_attributes(
     }
     if let Some(lock) = REGISTERED_HOST_RANGES.get() {
         if let Ok(mut map) = lock.lock() {
-            for (&base, entry) in map.iter_mut() {
-                if addr >= base && addr < base.saturating_add(entry.size) {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if addr < base.saturating_add(entry.size) {
                     let off = addr - base;
                     let gpu_base = find_or_map_userptr(ctx, base, entry.size, &mut entry.mappings)
                         .unwrap_or(base as u64);
                     return Some((addr as *mut c_void, (gpu_base + off as u64) as *mut c_void));
                 }
+            }
+            let u = addr as u64;
+            for (&base, entry) in map.iter() {
                 for (w, gpu_base) in &entry.mappings {
-                    if w.strong_count() > 0 {
-                        let u = addr as u64;
-                        if u >= *gpu_base && u < gpu_base.saturating_add(entry.size as u64) {
-                            let off = (u - *gpu_base) as usize;
-                            return Some(((base + off) as *mut c_void, addr as *mut c_void));
-                        }
+                    if w.strong_count() > 0
+                        && *gpu_base != base as u64
+                        && u >= *gpu_base
+                        && u < gpu_base.saturating_add(entry.size as u64)
+                    {
+                        let off = (u - *gpu_base) as usize;
+                        return Some(((base + off) as *mut c_void, addr as *mut c_void));
                     }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// Resolves a host range `[addr, addr + len)` strictly inside a registered/pinned host buffer
+/// mapped on `ctx`, returning its GPU `USERPTR` VA or `None` if unmapped/out-of-bounds.
+pub(crate) fn resolve_pinned_host_range(
+    ctx: &Arc<Context>,
+    addr: usize,
+    len: usize,
+) -> Option<u64> {
+    if addr == 0 || len == 0 {
+        return None;
+    }
+    let end = addr.checked_add(len)?;
+    if let Some(lock) = PINNED_HOST_ALLOCS.get() {
+        if let Ok(mut map) = lock.lock() {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if end <= base.saturating_add(entry.req_size) {
+                    let off = addr - base;
+                    let gpu_base = find_or_map_userptr(
+                        Some(ctx),
+                        base,
+                        entry.alloc_size,
+                        &mut entry.mappings,
+                    )?;
+                    return gpu_base.checked_add(off as u64);
+                }
+            }
+        }
+    }
+    if let Some(lock) = REGISTERED_HOST_RANGES.get() {
+        if let Ok(mut map) = lock.lock() {
+            if let Some((&base, entry)) = map.range_mut(..=addr).next_back() {
+                if end <= base.saturating_add(entry.size) {
+                    let off = addr - base;
+                    let gpu_base =
+                        find_or_map_userptr(Some(ctx), base, entry.size, &mut entry.mappings)?;
+                    return gpu_base.checked_add(off as u64);
                 }
             }
         }
@@ -180,12 +231,8 @@ pub(crate) fn lookup_managed_device_ptr(ptr: u64) -> Option<usize> {
     }
     let lock = MANAGED_DEVICE_RANGES.get()?;
     let map = lock.lock().ok()?;
-    for (&base, entry) in &*map {
-        if ptr >= base && ptr < base.saturating_add(entry.req_size as u64) {
-            return Some(entry.device_index);
-        }
-    }
-    None
+    let (&base, entry) = map.range(..=ptr).next_back()?;
+    (ptr < base.saturating_add(entry.req_size as u64)).then_some(entry.device_index)
 }
 
 fn is_managed_device_ptr(ptr: u64) -> bool {
@@ -311,7 +358,10 @@ pub(crate) fn host_alloc_zero_copy(
         .ok_or(CUresult::CUDA_ERROR_OUT_OF_MEMORY)?;
     let ptr = unsafe { alloc_isolated_pinned_pages(alloc_size) }?;
     let mut mappings = Vec::new();
-    if (flags & 0x02) != 0 {
+    // Under CUDA UVA, pinned host allocations are directly GPU-addressable even without
+    // explicit CU_MEMHOSTALLOC_DEVICEMAP (0x02) — eagerly USERPTR-map buffers <= 4 MiB
+    // (e.g. XLA GpuSemaphoreState / redzone counters) while keeping large buffers lazy.
+    if (flags & 0x02) != 0 || alloc_size <= 4 * 1024 * 1024 {
         if let Some(c) = ctx {
             crate::driver::synchronize_all_contexts();
             if let Ok(gpu_va) = c.register_userptr(ptr, alloc_size) {
@@ -554,7 +604,7 @@ pub(crate) fn try_free_managed_zero_copy(
 struct FatbinRegistry {
     next_handle: usize,
     validated_attention: HashMap<(usize, bool), bool>,
-    fatbins: HashMap<usize, Vec<u8>>,
+    fatbins: HashMap<usize, Arc<[u8]>>,
     functions: HashMap<usize, (usize, String)>,
     vars: HashMap<usize, (usize, String, usize)>,
     var_device_ptrs: HashMap<(usize, usize), (u64, Weak<Context>)>,
@@ -2607,8 +2657,8 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
 
         // For `nvcc -dc` / `-rdc=true` device-linked SASS-only `0xBA55ED50` fatbins (`dlink.o`)
         // that contain 0 PTX entries and no native AMDGPU HSACO, scan sibling `0xBA55ED50` records
-        // in the containing ELF `.nv_fatbin` section and link their PTX modules.
-        let stored_bytes = if image_bytes.len() >= 4
+        // in the containing ELF `.nv_fatbin` section and link their PTX modules (memoized per DSO).
+        let stored_bytes: Arc<[u8]> = if image_bytes.len() >= 4
             && u32::from_le_bytes([
                 image_bytes[0],
                 image_bytes[1],
@@ -2621,13 +2671,13 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
                 Ok(amda_compiler::ExtractedInput::FatbinHsaco(_))
             )
         {
-            if let Some(linked_ptx) = find_rdc_linked_ptx_for_fatbin_ptr(source_ptr) {
-                amda_compiler::build_uncompressed_ptx_fatbin(&linked_ptx)
+            if let Some(linked_fatbin) = find_rdc_linked_fatbin_for_ptr(source_ptr) {
+                linked_fatbin
             } else {
-                image_bytes.to_vec()
+                Arc::from(image_bytes)
             }
         } else {
-            image_bytes.to_vec()
+            Arc::from(image_bytes)
         };
 
         let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
@@ -2643,12 +2693,22 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
     .unwrap_or(core::ptr::null_mut())
 }
 
+#[cfg(unix)]
+type RdcDsoFatbinCache = Mutex<HashMap<usize, Option<Arc<[u8]>>>>;
+
+#[cfg(unix)]
+fn rdc_dso_fatbin_cache() -> &'static RdcDsoFatbinCache {
+    static CACHE: OnceLock<RdcDsoFatbinCache> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 /// Locates the ELF file containing `fatbin_ptr` via `dladdr` on Unix (falling back to
 /// `/proc/self/exe` on Linux when `fatbin_ptr` resides in the main executable and `dli_fname` is
-/// empty or unresolvable), extracts both `.nv_fatbin` and `__nv_relfatbin` sections, and links all
-/// `0xBA55ED50` PTX entries into one PTX module.
+/// empty or unresolvable), extracts both `.nv_fatbin` and `__nv_relfatbin` sections, links all
+/// `0xBA55ED50` PTX entries into one PTX fatbin, and caches the result per loaded DSO base address
+/// so SASS-only libraries with dozens of fatbins read and scan the ELF at most once.
 #[cfg(unix)]
-fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<String> {
+fn find_rdc_linked_fatbin_for_ptr(fatbin_ptr: *const c_void) -> Option<Arc<[u8]>> {
     #[repr(C)]
     struct DlInfo {
         dli_fname: *const c_char,
@@ -2667,6 +2727,19 @@ fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<Strin
         dli_saddr: core::ptr::null_mut(),
     };
     let ok = unsafe { dladdr(fatbin_ptr, &mut info) };
+    let cache_key = if ok != 0 {
+        info.dli_fbase as usize
+    } else {
+        0
+    };
+    if let Some(cached) = rdc_dso_fatbin_cache()
+        .lock()
+        .expect("rdc dso fatbin cache lock")
+        .get(&cache_key)
+    {
+        return cached.clone();
+    }
+
     let path_opt = if ok != 0 && !info.dli_fname.is_null() {
         unsafe { CStr::from_ptr(info.dli_fname) }
             .to_str()
@@ -2675,24 +2748,22 @@ fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<Strin
     } else {
         None
     };
-    let elf_bytes = match path_opt.and_then(|p| std::fs::read(p).ok()) {
-        Some(bytes) => bytes,
-        None => {
-            #[cfg(target_os = "linux")]
-            {
-                std::fs::read("/proc/self/exe").ok()?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return None;
-            }
-        }
-    };
-    extract_rdc_linked_ptx_from_elf64_bytes(&elf_bytes)
+    let elf_bytes = path_opt.and_then(|p| std::fs::read(p).ok());
+    #[cfg(target_os = "linux")]
+    let elf_bytes = elf_bytes.or_else(|| std::fs::read("/proc/self/exe").ok());
+    let result: Option<Arc<[u8]>> = elf_bytes
+        .as_deref()
+        .and_then(extract_rdc_linked_ptx_from_elf64_bytes)
+        .map(|ptx| Arc::from(amda_compiler::build_uncompressed_ptx_fatbin(&ptx)));
+    rdc_dso_fatbin_cache()
+        .lock()
+        .expect("rdc dso fatbin cache lock")
+        .insert(cache_key, result.clone());
+    result
 }
 
 #[cfg(not(unix))]
-fn find_rdc_linked_ptx_for_fatbin_ptr(_fatbin_ptr: *const c_void) -> Option<String> {
+fn find_rdc_linked_fatbin_for_ptr(_fatbin_ptr: *const c_void) -> Option<Arc<[u8]>> {
     None
 }
 

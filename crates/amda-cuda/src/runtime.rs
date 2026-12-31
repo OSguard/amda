@@ -50,6 +50,8 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::ffi::CString;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+#[cfg(unix)]
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 const PINNED_HOST_ALIGN: usize = 4096;
@@ -554,7 +556,7 @@ pub(crate) fn try_free_managed_zero_copy(
 struct FatbinRegistry {
     next_handle: usize,
     validated_attention: HashMap<(usize, bool), bool>,
-    fatbins: HashMap<usize, Vec<u8>>,
+    fatbins: HashMap<usize, Arc<[u8]>>,
     functions: HashMap<usize, (usize, String)>,
     vars: HashMap<usize, (usize, String, usize)>,
     var_device_ptrs: HashMap<(usize, usize), (u64, Weak<Context>)>,
@@ -2608,7 +2610,7 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
         // For `nvcc -dc` / `-rdc=true` device-linked SASS-only `0xBA55ED50` fatbins (`dlink.o`)
         // that contain 0 PTX entries and no native AMDGPU HSACO, scan sibling `0xBA55ED50` records
         // in the containing ELF `.nv_fatbin` section and link their PTX modules.
-        let stored_bytes = if image_bytes.len() >= 4
+        let linked = if image_bytes.len() >= 4
             && u32::from_le_bytes([
                 image_bytes[0],
                 image_bytes[1],
@@ -2619,16 +2621,12 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
             && !matches!(
                 amda_compiler::inspect_module_bytes(image_bytes),
                 Ok(amda_compiler::ExtractedInput::FatbinHsaco(_))
-            )
-        {
-            if let Some(linked_ptx) = find_rdc_linked_ptx_for_fatbin_ptr(source_ptr) {
-                amda_compiler::build_uncompressed_ptx_fatbin(&linked_ptx)
-            } else {
-                image_bytes.to_vec()
-            }
+            ) {
+            find_rdc_fatbin_for_ptr(source_ptr)
         } else {
-            image_bytes.to_vec()
+            None
         };
+        let stored_bytes = linked.unwrap_or_else(|| Arc::from(image_bytes));
 
         let mut reg = fatbin_registry().lock().expect("fatbin registry lock");
         let id = reg.alloc_handle();
@@ -2643,12 +2641,60 @@ pub extern "C" fn __cudaRegisterFatBinary(fatCubin: *mut c_void) -> *mut *mut c_
     .unwrap_or(core::ptr::null_mut())
 }
 
-/// Locates the ELF file containing `fatbin_ptr` via `dladdr` on Unix (falling back to
-/// `/proc/self/exe` on Linux when `fatbin_ptr` resides in the main executable and `dli_fname` is
-/// empty or unresolvable), extracts both `.nv_fatbin` and `__nv_relfatbin` sections, and links all
-/// `0xBA55ED50` PTX entries into one PTX module.
 #[cfg(unix)]
-fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<String> {
+struct RdcScan {
+    stamp: (u64, std::time::SystemTime),
+    fatbin: Option<Arc<[u8]>>,
+}
+
+#[cfg(unix)]
+type RdcCache = Mutex<HashMap<PathBuf, Arc<Mutex<Option<RdcScan>>>>>;
+
+#[cfg(unix)]
+fn cached_rdc_fatbin(
+    cache: &RdcCache,
+    path: &Path,
+    read: impl FnOnce(&Path) -> std::io::Result<Vec<u8>>,
+) -> std::io::Result<Option<Arc<[u8]>>> {
+    let slot = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .entry(path.to_owned())
+        .or_default()
+        .clone();
+    // Only registrations for this path wait for I/O and linking.
+    let mut cached = slot.lock().unwrap_or_else(|e| e.into_inner());
+    let stamp = || {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.len(), meta.modified().ok()?))
+    };
+    let before = stamp();
+    if let Some(scan) = cached.as_ref() {
+        if Some(scan.stamp) == before {
+            return Ok(scan.fatbin.clone());
+        }
+    }
+
+    *cached = None;
+    let ptx = extract_rdc_linked_ptx_from_elf64_bytes(&read(path)?);
+    let fatbin = ptx.map(|s| Arc::from(amda_compiler::build_uncompressed_ptx_fatbin(&s)));
+    // An unreadable stamp or a concurrent rewrite makes the result unsafe to reuse.
+    if before == stamp() {
+        *cached = before.map(|stamp| RdcScan {
+            stamp,
+            fatbin: fatbin.clone(),
+        });
+    }
+    Ok(fatbin)
+}
+
+/// Finds the linked PTX fatbin for the ELF containing `fatbin_ptr`. On Linux, only a
+/// missing or unreadable path warrants trying `/proc/self/exe`. A PTX miss is definitive.
+#[cfg(unix)]
+fn find_rdc_fatbin_for_ptr(fatbin_ptr: *const c_void) -> Option<Arc<[u8]>> {
+    use std::os::unix::ffi::OsStrExt;
+    static CACHE: OnceLock<RdcCache> = OnceLock::new();
+
     #[repr(C)]
     struct DlInfo {
         dli_fname: *const c_char,
@@ -2660,6 +2706,8 @@ fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<Strin
         fn dladdr(addr: *const c_void, info: *mut DlInfo) -> c_int;
     }
 
+    let cache = CACHE.get_or_init(RdcCache::default);
+    let lookup = |path: &Path| cached_rdc_fatbin(cache, path, |p| std::fs::read(p));
     let mut info = DlInfo {
         dli_fname: core::ptr::null(),
         dli_fbase: core::ptr::null_mut(),
@@ -2667,32 +2715,22 @@ fn find_rdc_linked_ptx_for_fatbin_ptr(fatbin_ptr: *const c_void) -> Option<Strin
         dli_saddr: core::ptr::null_mut(),
     };
     let ok = unsafe { dladdr(fatbin_ptr, &mut info) };
-    let path_opt = if ok != 0 && !info.dli_fname.is_null() {
-        unsafe { CStr::from_ptr(info.dli_fname) }
-            .to_str()
-            .ok()
-            .filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let elf_bytes = match path_opt.and_then(|p| std::fs::read(p).ok()) {
-        Some(bytes) => bytes,
-        None => {
-            #[cfg(target_os = "linux")]
-            {
-                std::fs::read("/proc/self/exe").ok()?
-            }
-            #[cfg(not(target_os = "linux"))]
-            {
-                return None;
+    if ok != 0 && !info.dli_fname.is_null() {
+        let name = unsafe { CStr::from_ptr(info.dli_fname) }.to_bytes();
+        if !name.is_empty() {
+            if let Ok(fatbin) = lookup(Path::new(std::ffi::OsStr::from_bytes(name))) {
+                return fatbin;
             }
         }
-    };
-    extract_rdc_linked_ptx_from_elf64_bytes(&elf_bytes)
+    }
+    #[cfg(target_os = "linux")]
+    return lookup(Path::new("/proc/self/exe")).ok().flatten();
+    #[cfg(not(target_os = "linux"))]
+    None
 }
 
 #[cfg(not(unix))]
-fn find_rdc_linked_ptx_for_fatbin_ptr(_fatbin_ptr: *const c_void) -> Option<String> {
+fn find_rdc_fatbin_for_ptr(_fatbin_ptr: *const c_void) -> Option<Arc<[u8]>> {
     None
 }
 
@@ -5283,8 +5321,7 @@ mod tests {
         assert_eq!(cuCtxDestroy_v2(ctx), CUresult::CUDA_SUCCESS);
     }
 
-    #[test]
-    fn rdc_elf64_with_sass_nv_fatbin_and_ptx_nv_relfatbin_recovers_and_compiles_multi_tu_ptx() {
+    fn rdc_elf64_fixture(with_ptx: bool) -> Vec<u8> {
         // 1. Build a SASS-only (`kind = 2`, 0 PTX entries) `.nv_fatbin` section simulating `dlink.o`.
         let mut sass_fb = vec![0u8; 16 + 64 + 8];
         sass_fb[0..4].copy_from_slice(&amda_compiler::fatbin::FATBIN_MAGIC.to_le_bytes());
@@ -5328,6 +5365,9 @@ mod tests {
                 relfatbin.push(0);
             }
             relfatbin.extend_from_slice(rec);
+        }
+        if !with_ptx {
+            relfatbin.fill(0); // Keep the ELF size fixed for mtime-only changes.
         }
 
         // 3. Construct a minimal 64-bit little-endian ELF image containing `.shstrtab`,
@@ -5373,8 +5413,12 @@ mod tests {
         elf[58..60].copy_from_slice(&64u16.to_le_bytes()); // e_shentsize
         elf[60..62].copy_from_slice(&4u16.to_le_bytes()); // e_shnum
         elf[62..64].copy_from_slice(&1u16.to_le_bytes()); // e_shstrndx
+        elf
+    }
 
-        // 4. Verify multi-section RDC extraction & linking, plus full PTX->HSACO compilation.
+    #[test]
+    fn rdc_elf64_with_sass_nv_fatbin_and_ptx_nv_relfatbin_recovers_and_compiles_multi_tu_ptx() {
+        let elf = rdc_elf64_fixture(true);
         let linked_ptx = extract_rdc_linked_ptx_from_elf64_bytes(&elf)
             .expect("must recover PTX from __nv_relfatbin even when .nv_fatbin is SASS-only");
         assert!(
@@ -5392,6 +5436,72 @@ mod tests {
             .expect("linked multi-TU RDC PTX must compile cleanly");
         let parsed = amda_elf::parse_hsaco(&artifact.hsaco).expect("valid HSACO");
         assert!(parsed.kernels.iter().any(|k| k.name == "merkle_rdc_entry"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rdc_cache_reads_once_per_file_version_with_and_without_ptx() {
+        use std::io::Write;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, SystemTime};
+
+        let path = std::env::temp_dir().join(format!("amda-rdc-{}.so", std::process::id()));
+        let cache = RdcCache::default();
+        let reads = AtomicUsize::new(0);
+        let lookup = || {
+            cached_rdc_fatbin(&cache, &path, |p| {
+                reads.fetch_add(1, Ordering::Relaxed);
+                std::fs::read(p)
+            })
+            .unwrap()
+        };
+        let mut file = std::fs::File::create_new(&path).unwrap();
+        file.write_all(&rdc_elf64_fixture(false)).unwrap();
+        file.set_modified(SystemTime::UNIX_EPOCH).unwrap();
+        let start = std::sync::Barrier::new(6);
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    start.wait();
+                    for _ in 0..80 {
+                        assert!(lookup().is_none());
+                    }
+                });
+            }
+        });
+        assert_eq!(reads.load(Ordering::Relaxed), 1);
+
+        let mut elf = rdc_elf64_fixture(true);
+        let modified = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
+        std::fs::write(&path, &elf).unwrap();
+        file.set_modified(modified).unwrap();
+        let linked = lookup().unwrap();
+        let ptx = extract_rdc_linked_ptx_from_elf64_bytes(&elf).unwrap();
+        assert_eq!(&*linked, amda_compiler::build_uncompressed_ptx_fatbin(&ptx));
+        for _ in 0..475 {
+            assert!(Arc::ptr_eq(&linked, &lookup().unwrap()));
+        }
+        assert_eq!(reads.load(Ordering::Relaxed), 2);
+
+        elf.push(0);
+        std::fs::write(&path, &elf).unwrap();
+        file.set_modified(modified).unwrap();
+        assert_eq!(lookup().unwrap(), linked);
+        assert_eq!(reads.load(Ordering::Relaxed), 3);
+        std::fs::remove_file(&path).unwrap();
+        assert!(cached_rdc_fatbin(&cache, &path, |p| std::fs::read(p)).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rdc_cache_retries_after_read_error_or_panic() {
+        let cache = RdcCache::default();
+        let path = Path::new("Cargo.toml");
+        let failed = cached_rdc_fatbin(&cache, path, |_| Err(std::io::Error::other("read")));
+        assert!(failed.is_err());
+        assert!(catch_unwind(|| cached_rdc_fatbin(&cache, path, |_| panic!("scan"))).is_err());
+        let retried = cached_rdc_fatbin(&cache, path, |_| Ok(rdc_elf64_fixture(true)));
+        assert!(retried.unwrap().is_some());
     }
 
     #[test]

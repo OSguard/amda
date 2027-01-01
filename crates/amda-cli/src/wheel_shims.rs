@@ -5501,19 +5501,146 @@ def _amda_probe_triton_target(arch):
     # and load just this wheel's extension, without site hooks or a JIT cache.
     probe = """
 import sys
-sys.path.insert(0, sys.argv[1])
-from libtriton import amd, ir
-ctx = ir.context()
-pm = ir.pass_manager(ctx)
-amd.passes.ttgpuir.add_warp_pipeline_conversion(pm, sys.argv[2])
-pm.run(ir.builder(ctx).create_module(), "amda_probe")
+try:
+    sys.path.insert(0, sys.argv[1])
+    from libtriton import amd, ir
+    ctx = ir.context()
+    pm = ir.pass_manager(ctx)
+    add_pass = amd.passes.ttgpuir.add_warp_pipeline_conversion
+    mod = ir.builder(ctx).create_module()
+except Exception as exc:
+    sys.stderr.write(f"AMDA_PROBE_API_ERROR:{type(exc).__name__}:{exc}\\n")
+    sys.exit(2)
+add_pass(pm, sys.argv[2])
+pm.run(mod, "amda_probe")
 """
     result = subprocess.run(
         [sys.executable, "-ISB", "-c", probe, os.path.dirname(libtriton.__file__), arch],
         env={k: v for k, v in os.environ.items() if not k.startswith(("MLIR_", "TRITON_"))},
-        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30,
+        stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True, timeout=30,
     )
-    return result.returncode == 0
+    if result.returncode == 0:
+        return True
+    err_text = (result.stderr or "").strip()
+    if result.returncode == 2 or "AMDA_PROBE_API_ERROR:" in err_text:
+        _trace_triton(
+            f"Triton target probe API mismatch for {arch}; keeping native backend ({err_text[:240]})"
+        )
+        return True
+    if err_text:
+        _trace_triton(f"Triton target probe rejected {arch}: {err_text[:240]}")
+    return False
+
+
+def _decode_kfd_isa_target(ver):
+    ver = int(ver)
+    if ver <= 0:
+        return ""
+    major = ver // 10000
+    minor = (ver // 100) % 100
+    step = ver % 100
+    if major < 9 or major > 15:
+        return ""
+    exact = {
+        90008: "gfx908",
+        90010: "gfx90a",
+        90402: "gfx942",
+        90500: "gfx950",
+        100300: "gfx1030",
+        110000: "gfx1100",
+        110001: "gfx1101",
+        110002: "gfx1102",
+        110003: "gfx1103",
+        110500: "gfx1150",
+        110501: "gfx1151",
+        120000: "gfx1200",
+        120001: "gfx1201",
+    }
+    if ver in exact:
+        return exact[ver]
+    if major == 9:
+        if minor == 0:
+            return "gfx908" if step <= 9 else "gfx90a"
+        return "gfx942" if minor <= 4 else "gfx950"
+    if major == 10:
+        return "gfx1030"
+    if major == 11:
+        return "gfx1151" if minor == 5 else "gfx1100"
+    return "gfx1201"
+
+
+def _amda_detect_triton_target_arches(
+    libcuda=None,
+    nodes_glob="/sys/class/kfd/kfd/topology/nodes/*/properties",
+):
+    if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
+        first = _amda_inductor_amd_props(0)
+        if not first:
+            return None, "cannot read device 0 properties"
+        count = getattr(_AMDA_TRITON_TEST_UTILS_FACTORY(), "get_device_count", lambda: 1)()
+        arches = []
+        for device in range(count):
+            props = first if device == 0 else _amda_inductor_amd_props(device)
+            if not props:
+                return None, f"cannot read device {device} properties"
+            arch = str(props["arch"]).split(":", 1)[0].strip()
+            if arch and arch not in arches:
+                arches.append(arch)
+        return (arches, None) if arches else (None, "cannot determine device arch")
+
+    forced = os.environ.get("AMDA_FORCE_GFX_ARCH", "").strip()
+    if forced:
+        return [forced.split(":", 1)[0].strip()], None
+    if os.environ.get("AMDA_BACKEND", "").strip().lower() == "mock":
+        mock_arch = os.environ.get("AMDA_MOCK_ARCH", "gfx942").strip().split(":", 1)[0].strip()
+        return [mock_arch or "gfx942"], None
+
+    # Read KFD sysfs topology directly so importing torch._inductor does not open /dev/kfd.
+    sysfs_arches = []
+    for path in sorted(glob.glob(nodes_glob)):
+        try:
+            simd_count = 0
+            gfx_ver = 0
+            with open(path, "r", encoding="utf-8", errors="ignore") as fh:
+                for line in fh:
+                    parts = line.split()
+                    if len(parts) < 2:
+                        continue
+                    if parts[0] == "simd_count":
+                        simd_count = int(parts[1])
+                    elif parts[0] == "gfx_target_version":
+                        gfx_ver = int(parts[1])
+            if simd_count > 0 and gfx_ver > 0:
+                arch = _decode_kfd_isa_target(gfx_ver)
+                if arch and arch not in sysfs_arches:
+                    sysfs_arches.append(arch)
+        except Exception:
+            continue
+    if sysfs_arches:
+        return sysfs_arches, None
+
+    if not libcuda:
+        return None, "missing AMDA libcuda"
+    first = _amda_inductor_amd_props(0)
+    if not first:
+        return None, "cannot read device 0 properties"
+    mode = getattr(os, "RTLD_LAZY", 1) | getattr(os, "RTLD_LOCAL", 0)
+    lib = ctypes.CDLL(libcuda, mode=mode)
+    get_count = lib.cuDeviceGetCount
+    get_count.argtypes = [ctypes.POINTER(ctypes.c_int)]
+    get_count.restype = ctypes.c_int
+    n = ctypes.c_int()
+    if get_count(ctypes.byref(n)) != 0 or n.value < 1:
+        return None, "cannot enumerate AMDA devices"
+    arches = []
+    for device in range(n.value):
+        props = first if device == 0 else _amda_inductor_amd_props(device)
+        if not props:
+            return None, f"cannot read device {device} properties"
+        arch = str(props["arch"]).split(":", 1)[0].strip()
+        if arch and arch not in arches:
+            arches.append(arch)
+    return (arches, None) if arches else (None, "cannot determine device arch")
 
 
 def _amda_triton_skip_reason():
@@ -5522,6 +5649,7 @@ def _amda_triton_skip_reason():
     selected = os.environ.get("TRITON_DEFAULT_BACKEND", "").strip().lower()
     if selected and selected not in ("amd", "hip"):
         return f"TRITON_DEFAULT_BACKEND={selected}"
+    libcuda = None
     if _AMDA_TRITON_TEST_UTILS_FACTORY is None:
         if not _find_triton_amd_codegen():
             return "missing Triton AMD codegen library"
@@ -5531,28 +5659,12 @@ def _amda_triton_skip_reason():
     if selected:
         return None
 
-    # The driver and Inductor registries are process-wide. The first property
-    # query initializes AMDA, after which cuDeviceGetCount is available.
-    first = _amda_inductor_amd_props(0)
-    if not first:
-        return "cannot read device 0 properties"
-    if _AMDA_TRITON_TEST_UTILS_FACTORY is not None:
-        count = getattr(_AMDA_TRITON_TEST_UTILS_FACTORY(), "get_device_count", lambda: 1)()
-    else:
-        n = ctypes.c_int()
-        if ctypes.CDLL(libcuda).cuDeviceGetCount(ctypes.byref(n)) != 0 or n.value < 1:
-            return "cannot enumerate AMDA devices"
-        count = n.value
-    checked = set()
-    for device in range(count):
-        props = first if device == 0 else _amda_inductor_amd_props(device)
-        if not props:
-            return f"cannot read device {device} properties"
-        arch = props["arch"]
-        if arch not in checked:
-            if not _amda_probe_triton_target(arch):
-                return f"Triton AMD target probe failed for {arch} (device {device})"
-            checked.add(arch)
+    arches, err = _amda_detect_triton_target_arches(libcuda=libcuda)
+    if err:
+        return err
+    for arch in arches:
+        if not _amda_probe_triton_target(arch):
+            return f"Triton AMD target probe failed for {arch}"
     return None
 
 
@@ -12016,6 +12128,66 @@ assert ws._decode_kfd_gfx_target_version(90010) == "gfx90a"
 assert ws._decode_kfd_gfx_target_version(90500) == "gfx950"
 assert ws._decode_kfd_gfx_target_version(120001) == "gfx1201"
 assert ws._decode_kfd_gfx_target_version(0) == ""
+
+# Verify ISA-family decoding, fork-safe KFD sysfs discovery, and probe API-drift handling.
+import subprocess, tempfile
+for _ver, _exp in [
+    (90402, "gfx942"),
+    (90500, "gfx950"),
+    (100300, "gfx1030"),
+    (100306, "gfx1030"),
+    (110000, "gfx1100"),
+    (110501, "gfx1151"),
+    (120001, "gfx1201"),
+    (120002, "gfx1201"),
+    (0, ""),
+]:
+    assert ws._decode_kfd_isa_target(_ver) == _exp, (_ver, ws._decode_kfd_isa_target(_ver), _exp)
+
+orig_factory = ws._AMDA_TRITON_TEST_UTILS_FACTORY
+orig_props = ws._amda_inductor_amd_props
+props_calls = []
+ws._AMDA_TRITON_TEST_UTILS_FACTORY = None
+ws._amda_inductor_amd_props = lambda d=0: props_calls.append(d) or None
+try:
+    with tempfile.TemporaryDirectory() as td:
+        for idx, (simds, ver) in enumerate([(0, 0), (304, 90402)]):
+            nd = os.path.join(td, str(idx))
+            os.makedirs(nd)
+            with open(os.path.join(nd, "properties"), "w", encoding="utf-8") as fh:
+                fh.write(f"simd_count {simds}\ngfx_target_version {ver}\n")
+        assert ws._amda_detect_triton_target_arches(nodes_glob=os.path.join(td, "*", "properties")) == (["gfx942"], None)
+        nd2 = os.path.join(td, "2")
+        os.makedirs(nd2)
+        with open(os.path.join(nd2, "properties"), "w", encoding="utf-8") as fh:
+            fh.write("simd_count 144\ngfx_target_version 100306\n")
+        assert ws._amda_detect_triton_target_arches(nodes_glob=os.path.join(td, "*", "properties")) == (["gfx942", "gfx1030"], None)
+        os.environ["AMDA_FORCE_GFX_ARCH"] = "gfx1201:xnack-"
+        try:
+            assert ws._amda_detect_triton_target_arches(nodes_glob=os.path.join(td, "*", "properties")) == (["gfx1201"], None)
+        finally:
+            os.environ.pop("AMDA_FORCE_GFX_ARCH", None)
+    assert props_calls == [], f"sysfs discovery unexpectedly called libcuda props: {props_calls}"
+finally:
+    ws._AMDA_TRITON_TEST_UTILS_FACTORY = orig_factory
+    ws._amda_inductor_amd_props = orig_props
+
+orig_run = subprocess.run
+orig_triton_c = sys.modules.get("triton._C")
+sys.modules["triton._C"] = types.SimpleNamespace(libtriton=types.SimpleNamespace(__file__="/fake/libtriton.so"))
+try:
+    subprocess.run = lambda *a, **kw: types.SimpleNamespace(returncode=0, stderr="")
+    assert ws._amda_probe_triton_target("gfx942") is True
+    subprocess.run = lambda *a, **kw: types.SimpleNamespace(returncode=2, stderr="AMDA_PROBE_API_ERROR:AttributeError:renamed\n")
+    assert ws._amda_probe_triton_target("gfx942") is True
+    subprocess.run = lambda *a, **kw: types.SimpleNamespace(returncode=1, stderr="error: unsupported target: 'gfx1030'\n")
+    assert ws._amda_probe_triton_target("gfx1030") is False
+finally:
+    subprocess.run = orig_run
+    if orig_triton_c is None:
+        sys.modules.pop("triton._C", None)
+    else:
+        sys.modules["triton._C"] = orig_triton_c
 
 # 3. Verify _AmdaRocmPlatformLoader populates _GCN_ARCH without calling torch.cuda.get_device_properties
 ws._AMDA_TRITON_TEST_UTILS_FACTORY = lambda: types.SimpleNamespace(
